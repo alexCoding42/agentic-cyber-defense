@@ -249,6 +249,24 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.bot.actions.authorize(permitted))
         permitted.response.send_message.assert_not_awaited()
 
+    async def test_hostinger_is_reported_separately_and_can_be_investigated_manually(self):
+        seed_alert(self.store, "ordinary-warning", priority="Warning")
+        alert_id = seed_alert(self.store, "hostinger-warning", priority="Warning")
+        interaction = self.interaction(followup=AsyncMock())
+        with self.store.db:
+            self.store.db.execute("UPDATE events SET hostinger_telemetry = 1 WHERE id = ?", (alert_id,))
+
+        await self.bot.actions.report(interaction, SimpleNamespace(value="1h"))
+        report = interaction.response.send_message.await_args.args[0]
+        self.assertIn("Warning · 1", report)
+        self.assertIn("Télémétrie Hostinger filtrée · 1", report)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0], 0)
+
+        await self.bot.actions.slash_investigate(interaction, alert_id)
+        interaction.followup.send.assert_awaited_once()
+        job = self.store.db.execute("SELECT alert_id, auto_at FROM investigations").fetchone()
+        self.assertEqual(tuple(job), (alert_id, None))
+
     async def test_alert_buttons_require_a_tracked_notification_from_the_bot(self):
         alert_id = seed_alert(self.store, "fixture-message")
         channel_id = DISCORD_IDS["critical_alerts_channel_id"]

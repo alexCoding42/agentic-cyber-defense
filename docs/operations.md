@@ -24,7 +24,7 @@ With approval to post a synthetic alert to Discord, run `sudo systemctl kill --k
 
 ## Mission 07 — Hostinger telemetry tuning
 
-This proposal awaits review before deployment. Review the event-time ancestry and privileges before enabling classification.
+This opt-in collector setting is specific to the verified Hostinger telemetry profile. Confirm the full execution context on the target VPS before enabling it.
 
 ### VPS findings from 2 December 2026
 
@@ -33,42 +33,31 @@ This proposal awaits review before deployment. Review the event-time ancestry an
 - All 31 parent scripts match the script recorded in the immediately preceding QEMU `guest-exec` call byte for byte, using the decoded Falco field and the script substring in the QEMU message. The corresponding journal entries were 21–92 ms earlier. Journald attributes them to the root `/usr/sbin/qemu-ga` process in `qemu-guest-agent.service`. The logged command starts with GNU `timeout` and invokes `sh -c`. The expected chain from the executable back to PID 1 is `f` → `/usr/bin/dash` → `/usr/bin/timeout` → `/usr/sbin/qemu-ga` → `/usr/lib/systemd/systemd`. The live guest agent's parent was PID 1, `/bin/sh` resolved to `/usr/bin/dash`, and the Dash, Coreutils and QEMU guest-agent package verifications produced no discrepancies. The shell and timeout paths in this particular chain still need confirmation at event time.
 - The QEMU journal recorded 137 earlier launches naming `/usr/local/sbin/.hstgr-telemetry`. Of those, 135 also used the documented `/hostinger-telemetry-<id>` form. The last was at 07:35:38 UTC on 1 December, about an hour before the first `/dev/shm` event. The current commands omit the old path, and the old file was absent when checked. Hostinger documents periodic root-only security checks via the guest agent and describes the `/hostinger-telemetry-<id>` form. The exact script match, timing and changeover support attribution of the current executions to the same telemetry function. The article gives neither the new path nor a digest for the volatile executable. [Hostinger's VPS telemetry and guest agent documentation](https://www.hostinger.com/support/what-the-hostinger-telemetry-file-and-qemu-guest-agent-do-on-hostinger-vps/)
 
-### Proposed collector configuration
+On 2 December at 15:35:02 UTC, enriched Falco output and an independent `/proc` snapshot agreed on the natural execution `/dev/shm/hstgr.7dd7VZ/f` (PID 778497). The complete chain was `/usr/bin/dash` (778489), `/usr/bin/timeout` (778487), `/usr/sbin/qemu-ga` (759) and `/usr/lib/systemd/systemd` (1). The payload had real and effective UID and GID 0, audit login UID unset, no TTY, and `NoNewPrivs` equal to 0. Its effective and permitted capability masks were both `000001ffffffffff`. It ran in `/system.slice/qemu-guest-agent.service`, and the two command-line hashes matched the prevalent variant below.
 
-Use an opt-in profile named `hostinger-telemetry` in the local collector TOML. Start with Falco enrichment and run the profile in observation mode while all alerts follow normal routing. Compare natural recurrences with QEMU and confirm the canonical ancestry and capability sets on the event itself. For the enrichment, append the following item to Falco's effective `append_output` list using local configuration. Validate the merged configuration, including existing list entries, before applying it. [Falco output formatting](https://falco.org/docs/concepts/outputs/formatting/) · [Falco syscall fields](https://falco.org/docs/reference/rules/supported-fields/)
+### Enable the verified collector profile
 
-```yaml
-append_output:
-  - match:
-      source: syscall
-      rule: Execution from /dev/shm
-    extra_fields:
-      - proc.pid
-      - proc.ppid
-      - proc.pexepath
-      - "proc.apid[2]"
-      - "proc.apid[3]"
-      - "proc.apid[4]"
-      - "proc.aexepath[2]"
-      - "proc.aexepath[3]"
-      - "proc.aexepath[4]"
-      - thread.cgroups
-      - thread.cap_effective
-      - thread.cap_permitted
+Install the [local Falco output configuration](../deploy/falco/95-mission-07-hostinger-context.yaml) in `/etc/falco/config.d/` after validating the merged configuration, including existing `append_output` entries. Reload `falco-modern-bpf.service` in an approved window. Falco adds context to JSON for `Execution from /dev/shm` while the official rule continues producing alerts. Observe a natural recurrence with regular routing before enabling the collector option. [Falco output formatting](https://falco.org/docs/concepts/outputs/formatting/) · [Falco syscall fields](https://falco.org/docs/reference/rules/supported-fields/)
+
+Add this setting to the existing `[service]` section of `/etc/agentic-cyber-defense/config.toml`, then restart `agentic-cyber-defense.service`. Omit it or use `false` for regular routing.
+
+```toml
+[service]
+filter_hostinger_telemetry = true
 ```
 
-Require every predicate to match on an original journal event. Restrict the profile to the exact rule, source `syscall`, priority `Warning`, a successful `execve` on the host, and a full path match of `/dev/shm/hstgr\.[A-Za-z0-9]{6}/f`, with the dot matched literally. Require the observed `f` and `sh` process names, root UID and GID, audit login UID -1, no TTY, and working directory `/`. Also require the confirmed executable paths at each ancestor depth through PID 1, the guest agent's service cgroup, the captured capability sets, and exact SHA-256 hashes of the UTF-8 bytes of the decoded Falco command-line fields. Check for missing, invalid or ambiguous fields and route those events normally. Match only hashes approved for the active profile. Keep the two early instances of the alternate parent command on normal routing unless that signature is explicitly verified and approved.
+The collector requires the exact rule, source `syscall`, priority `Warning`, a successful host `execve` and a full path match of `/dev/shm/hstgr\.[A-Za-z0-9]{6}/f`. It also requires exact process names, root UID and GID, audit login UID -1, no TTY, working directory `/`, the executable paths at each ancestor depth through PID 1, the guest agent's service cgroup, the captured capability sets, and exact command-line hashes. Absent or mismatched values follow normal routing. The profile only changes through a deliberate software update. The two early launches with a different parent command follow normal routing.
 
-For the prevalent variant, Falco's decoded `proc.pcmdline` has SHA-256 `d356ff89255ce18af4241d592d909da5cd181021b8ecc4716b1f294407ca5d91` (29 of 31). The decoded `proc.cmdline` has SHA-256 `c05e629321e934d6c085fb8ee54e5f78db5242971a44a6ed6cbff1cd76e3574c` (31 of 31). These hashes identify command lines. A payload change with identical recorded execution metadata would require a separately verified digest of the executed file to detect. If available, require that digest only when bound to the executed inode at event time.
+For the prevalent variant, Falco's decoded `proc.pcmdline` has SHA-256 `d356ff89255ce18af4241d592d909da5cd181021b8ecc4716b1f294407ca5d91` (29 of 31). The decoded `proc.cmdline` has SHA-256 `c05e629321e934d6c085fb8ee54e5f78db5242971a44a6ed6cbff1cd76e3574c` (31 of 31). These hashes identify command lines. The filter cannot verify the SHA-256 of the temporary executable. A modified payload with identical recorded execution metadata could be classified as known activity. The original Falco event remains available in the journal and SQLite for review.
 
-Store the raw Falco JSON, the classification and the journal checkpoint in one SQLite transaction. A classified event bypasses the Discord outbox and generates no automatic investigation. Keep explicit operator-initiated investigations available through the existing controls. Show the known activity and its count in `/report` for the selected period, with the original event still available under the ordinary retention policy. Apply the profile only to new events and leave historical rows and existing queue entries intact. Keep the official Falco rule active so the event is available to every journal consumer.
+The collector stores the raw Falco JSON, the classification and the journal checkpoint in one SQLite transaction. A classified event bypasses the Discord outbox and generates no automatic investigation. An authorized operator can still submit its event ID to `/investigate`. The ID is available in the local SQLite `events` table where `hostinger_telemetry = 1`. The `/report` command displays the filtered count separately for the selected period. The new column defaults to zero for existing rows, and existing notifications remain queued. Ordinary retention applies.
 
 ### Validation and removal
 
 1. Replay sanitized samples in an isolated database. Check origin, ancestry, privilege, command-line and path changes individually, along with missing fields, another rule, and a disabled profile. Confirm raw JSON preservation, checkpoint advancement, report counts, and the absence of both outbox entries and automatic investigations for a classified event.
 2. After approval and deployment, wait for a natural Hostinger run. Confirm that Falco emitted the expected enriched alert, SQLite retained the original with the known activity classification, `/report` includes it, and there is no associated Discord notification or automatic investigation. Record the event ID and time locally.
 3. On the host, use a unique temporary directory under `/dev/shm` and execute a copy of the system's `true` binary as an unprivileged user. Use a shell exit trap to remove the copy and the directory. Verify the separate event in Falco and SQLite and its delivered notification in the security-alerts channel.
-4. To withdraw the exception, disable or remove the profile and restart only the collector during an approved window. Confirm the next natural event follows normal routing. Existing classification markers remain available in reports until ordinary retention expires. Remove the local output enrichment separately if desired and validate the resulting Falco configuration before reloading it. Keep a protected copy of the prior collector config and local Falco config for rollback. Automatic replay of previously classified events is unavailable.
+4. To withdraw the exception, set `filter_hostinger_telemetry = false` or remove the setting and restart only the collector during an approved window. Confirm the next natural event follows normal routing. Existing classification markers remain available in reports until ordinary retention expires. Remove the local output enrichment separately if desired and validate the resulting Falco configuration before reloading it. Keep a protected copy of the prior collector config and local Falco config for rollback. Automatic replay of previously classified events is unavailable.
 
 ## Back up
 

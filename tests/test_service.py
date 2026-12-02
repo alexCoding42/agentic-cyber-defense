@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -14,7 +15,10 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 
 from journal import Journal
-from main import Bot, CHANNEL_KEYS, POLICY, StartupError, Store, deliver, gateway, load_config, make_embed, parse_alert
+from main import (
+    Bot, CHANNEL_KEYS, HOSTINGER_CONTEXT, POLICY, StartupError, Store, deliver, gateway, load_config, make_embed,
+    parse_alert,
+)
 
 
 def alert(priority="Warning", rule="Règle de test", timestamp="2026-03-29T01:03:00.123456789Z", **fields):
@@ -71,6 +75,51 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.checkpoint()["cursor"], "previous")
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
         self.assertIsNone(self.store.pending("security"))
+
+    def test_hostinger_requires_the_exact_enabled_profile(self):
+        commands = {"proc.cmdline": "fixture binary", "proc.pcmdline": "fixture parent"}
+        hashes = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in commands.items()}
+        fields = {
+            **HOSTINGER_CONTEXT, **commands, "proc.exepath": "/dev/shm/hstgr.aB123z/f",
+            "proc.pid": 80, "proc.ppid": 79, "proc.apid[2]": 78, "proc.apid[3]": 77,
+        }
+        raw = alert(rule="Execution from /dev/shm", **fields)
+        with patch("main.HOSTINGER_COMMAND_HASHES", hashes):
+            self.store.collect("disabled", raw, None, 30)
+            self.store.collect("exact", raw, None, 30, filter_hostinger_telemetry=True)
+            self.store.collect("exact", raw, None, 30)
+            self.store.collect(None, raw, None, 30, filter_hostinger_telemetry=True)
+            for index, key in enumerate(fields):
+                incomplete = fields.copy()
+                del incomplete[key]
+                mismatched = fields | {key: "different"}
+                for kind, context in (("missing", incomplete), ("changed", mismatched)):
+                    self.store.collect(
+                        f"{kind}-{index}", alert(rule="Execution from /dev/shm", **context), None, 30,
+                        filter_hostinger_telemetry=True,
+                    )
+            self.store.collect(
+                "new-priority", alert("Critical", rule="Execution from /dev/shm", **fields), None, 30,
+                filter_hostinger_telemetry=True,
+            )
+        db = self.store.db
+        filtered = db.execute("SELECT cursor, raw FROM events WHERE hostinger_telemetry = 1").fetchall()
+        self.assertEqual([tuple(row) for row in filtered], [("exact", raw)])
+        self.assertEqual(self.store.checkpoint()["cursor"], "new-priority")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], len(fields) * 2 + 3)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0], 0)
+
+    def test_hostinger_schema_preserves_old_alerts_and_notifications(self):
+        raw = alert()
+        self.store.collect("existing", raw, None, 30)
+        with self.store.db:
+            self.store.db.execute("ALTER TABLE events DROP COLUMN hostinger_telemetry")
+        self.store.close()
+        self.store = Store(self.path)
+        saved = self.store.db.execute("SELECT raw, hostinger_telemetry FROM events").fetchone()
+        self.assertEqual(tuple(saved), (raw, 0))
+        self.assertEqual(self.store.checkpoint()["cursor"], "existing")
+        self.assertEqual(self.store.pending("security")["cursor"], "existing")
 
     def test_notice_window_and_retention_of_each_group_member(self):
         with patch("main.time.time", return_value=100) as now:
