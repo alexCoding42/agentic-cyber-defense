@@ -59,6 +59,18 @@ The collector stores the raw Falco JSON, the classification and the journal chec
 3. On the host, use a unique temporary directory under `/dev/shm` and execute a copy of the system's `true` binary as an unprivileged user. Use a shell exit trap to remove the copy and the directory. Verify the separate event in Falco and SQLite and its delivered notification in the security-alerts channel.
 4. To withdraw the exception, set `filter_hostinger_telemetry = false` or remove the setting and restart only the collector during an approved window. Confirm the next natural event follows normal routing. Existing classification markers remain available in reports until ordinary retention expires. Remove the local output enrichment separately if desired and validate the resulting Falco configuration before reloading it. Keep a protected copy of the prior collector config and local Falco config for rollback. Automatic replay of previously classified events is unavailable.
 
+### Validation evidence for 2 December 2026
+
+| Check | Result |
+| --- | --- |
+| Falco schema and rules | Falco 0.45.2 dry-run succeeded with the production rule set in isolated configuration. The running service loaded the context file and resumed capture. |
+| Natural Hostinger execution before activation | The 15:35:02 UTC event matched the full profile. An isolated SQLite replay preserved the raw JSON and produced neither an outbox entry nor an investigation. Removing the parent field and changing the QEMU ancestor each produced a security outbox entry. |
+| Application regression suite | 29 passed. The native journal fixture was skipped because `systemd-journal-remote` was unavailable. The report and manual investigation tests passed. |
+| Production activation | The collector restarted with the option enabled at 15:37 UTC. The SQLite schema migration and Discord channel verification succeeded. |
+| Other execution from `/dev/shm` | Discord accepted the 15:37:15 UTC notification for an unprivileged copy of `true`. |
+| Same path pattern with different context | Discord accepted the notification for an unprivileged `true` named `f` in an `hstgr.XXXXXX` directory. The event had a different UID and ancestry. Both control paths were removed. |
+| Natural Hostinger execution after activation | Waiting for the next scheduled execution. |
+
 ## Back up
 
 Store backups in an encrypted, access-controlled location outside the checkout. Keep a record of the installed Git SHA, Codex and Falco versions, deployed unit files, local config and audit/rule overrides. Protect `config.toml`, journal exports and SQLite snapshots as incident data. Store the Discord token in the organization's secret store and reauthenticate the worker after restoration.
