@@ -1,0 +1,14 @@
+[Unit]
+Description=Agentic Cyber Defense - socket privé des investigations
+
+[Socket]
+ListenStream=/run/agentic-defense-ai.sock
+SocketUser=agentic-defense
+SocketGroup=agentic-defense
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,17 @@
+json_output: true
+stdout_output:
+  enabled: true
+syslog_output:
+  enabled: false
+log_stderr: true
+log_syslog: false
+webserver:
+  enabled: true
+  listen_address: 127.0.0.1
+  listen_port: 8765
+  prometheus_metrics_enabled: true
+metrics:
+  interval: 1h
+  enabled: true
+  output_rule: false
+  kernel_event_counters_enabled: true

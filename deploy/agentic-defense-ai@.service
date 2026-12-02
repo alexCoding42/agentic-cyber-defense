@@ -1,0 +1,43 @@
+[Unit]
+Description=Agentic Cyber Defense - analyse Codex isolée
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=agentic-defense-ai
+RuntimeDirectory=agentic-defense-ai
+RuntimeDirectoryMode=0700
+StateDirectory=agentic-defense-ai
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /opt/agentic-defense-ai/codex_worker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=305
+TimeoutStopSec=5
+KillMode=control-group
+CPUAccounting=yes
+MemoryAccounting=yes
+CPUQuota=100%
+MemoryMax=768M
+TasksMax=64
+LimitFSIZE=8M
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+TemporaryFileSystem=/etc:ro /var:ro /srv:ro /opt:ro /run:ro /usr/local:ro
+BindReadOnlyPaths=/opt/agentic-defense-ai /etc/ssl/certs /run/systemd/resolve/stub-resolv.conf:/etc/resolv.conf /etc/nsswitch.conf
+InaccessiblePaths=-/mnt -/media -/boot -/snap /usr/bin/sudo /usr/bin/su
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SocketBindDeny=any

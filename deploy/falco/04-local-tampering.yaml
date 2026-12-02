@@ -1,0 +1,58 @@
+- macro: mission04_file_change
+  condition: >
+    evt.rawres >= 0 and (
+      (evt.type in (open, openat, openat2, open_by_handle_at) and
+        (evt.is_open_write = true or evt.arg.flags contains O_F_CREATED or
+          evt.arg.flags contains O_TRUNC)) or
+      evt.type in (creat, unlink, unlinkat, mkdir, mkdirat, rmdir,
+        rename, renameat, renameat2, link, linkat, symlink, symlinkat,
+        chmod, fchmod, fchmodat, chown, fchown, fchownat, lchown))
+
+- list: mission04_ssh_key_paths
+  items: ['"^(/root|/home/[^/]+)/[.]ssh(/authorized_keys2?)?$"']
+
+- rule: SSH Authorized Keys Modification
+  desc: Detects changes to the host's standard OpenSSH authorized-key paths and their parent directories.
+  condition: >
+    mission04_file_change and (
+      fs.path.name regex anyof (mission04_ssh_key_paths) or
+      fs.path.source regex anyof (mission04_ssh_key_paths) or
+      fs.path.target regex anyof (mission04_ssh_key_paths) or
+      fd.name regex anyof (mission04_ssh_key_paths))
+  output: >
+    SSH Authorized Keys Modification |
+    operation=%evt.type path=%fs.path.name source=%fs.path.source target=%fs.path.target fd_path=%fd.name
+    user=%user.name uid=%user.uid loginuid=%user.loginuid process=%proc.name pid=%proc.pid parent=%proc.pname parent_pid=%proc.ppid
+    command=%proc.exepath container_id=%container.id container=%container.name
+  priority: CRITICAL
+  source: syscall
+  tags: [host, filesystem, ssh]
+
+- list: mission04_falco_config_paths
+  items: [/etc/falco, /etc/falcoctl]
+
+- list: mission04_falco_unit_paths
+  items:
+    - '"^/((etc|run)/systemd/system([.](control|attached))?|(usr/(local/)?)?lib/systemd/system)/([^/]+[.](wants|requires|upholds)/)?falco[^/]*[.](service|timer|socket|path)([.](d|wants|requires|upholds)(/.*)?|[.]dpkg-[^/]+)?$"'
+    - '"^/run/systemd/(transient|generator([.](early|late))?)/([^/]+[.](wants|requires|upholds)/)?falco[^/]*[.](service|timer|socket|path)([.]d(/.*)?)?$"'
+
+- rule: Falco Configuration Tampering
+  desc: Detects changes to Falco and Falcoctl configuration and to their systemd units.
+  condition: >
+    mission04_file_change and (
+      fs.path.name pmatch (mission04_falco_config_paths) or
+      fs.path.source pmatch (mission04_falco_config_paths) or
+      fs.path.target pmatch (mission04_falco_config_paths) or
+      fd.name pmatch (mission04_falco_config_paths) or
+      fs.path.name regex anyof (mission04_falco_unit_paths) or
+      fs.path.source regex anyof (mission04_falco_unit_paths) or
+      fs.path.target regex anyof (mission04_falco_unit_paths) or
+      fd.name regex anyof (mission04_falco_unit_paths))
+  output: >
+    Falco Configuration Tampering |
+    operation=%evt.type path=%fs.path.name source=%fs.path.source target=%fs.path.target fd_path=%fd.name
+    user=%user.name uid=%user.uid loginuid=%user.loginuid process=%proc.name pid=%proc.pid parent=%proc.pname parent_pid=%proc.ppid
+    command=%proc.exepath container_id=%container.id container=%container.name
+  priority: CRITICAL
+  source: syscall
+  tags: [host, filesystem, falco]

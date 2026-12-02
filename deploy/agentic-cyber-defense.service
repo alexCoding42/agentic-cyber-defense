@@ -1,0 +1,43 @@
+[Unit]
+Description=Agentic Cyber Defense - Falco alerts to Discord
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/agentic-cyber-defense/config.toml
+ConditionPathExists=/etc/agentic-cyber-defense/discord_token
+
+[Service]
+Type=exec
+User=agentic-defense
+Group=agentic-defense
+SupplementaryGroups=systemd-journal
+LoadCredential=discord_token:/etc/agentic-cyber-defense/discord_token
+StateDirectory=agentic-cyber-defense
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/agentic-cyber-defense/venv/bin/python -E -s -B /opt/agentic-cyber-defense/main.py
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=40s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agentic-cyber-defense
+CPUAccounting=yes
+MemoryAccounting=yes
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SocketBindDeny=any
+CapabilityBoundingSet=
+InaccessiblePaths=-/srv/projects -/run/docker.sock -/run/containerd/containerd.sock -/run/podman/podman.sock
+
+[Install]
+WantedBy=multi-user.target

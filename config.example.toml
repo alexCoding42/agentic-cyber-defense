@@ -1,0 +1,22 @@
+[discord]
+# Replace all seven zeros with IDs from your private Discord server.
+application_id = 0
+guild_id = 0
+authorized_user_id = 0
+critical_alerts_channel_id = 0
+security_alerts_channel_id = 0
+investigations_channel_id = 0
+assistant_channel_id = 0
+
+[service]
+notice_window_seconds = 30
+retention_days = 30
+
+[investigations]
+# Enable only after the isolated worker has passed preflight and signed in.
+enabled = false
+timeout_seconds = 180
+context_bytes = 16384
+automatic_per_hour = 6
+analysis_attempts = 2
+publication_attempts = 3

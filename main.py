@@ -1,0 +1,488 @@
+"""Collect Falco events and deliver the SQLite notification queue to Discord."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import signal
+import sqlite3
+import time
+import tomllib
+import unicodedata
+import uuid
+from contextlib import closing
+from functools import partial
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import discord
+
+import dfir
+import evidence
+import investigations
+from discord_actions import Actions, render
+from journal import Journal
+
+LOG = logging.getLogger("agentic-cyber-defense")
+PARIS = ZoneInfo("Europe/Paris")
+CONFIG_PATH = Path("/etc/agentic-cyber-defense/config.toml")
+STATE_PATH = Path("/var/lib/agentic-cyber-defense/events.sqlite3")
+CHANNEL_KEYS = (
+    "critical_alerts_channel_id", "security_alerts_channel_id",
+    "investigations_channel_id", "assistant_channel_id",
+)
+POLICY = {
+    "Emergency": ("critical", 0xC0392B),
+    "Alert": ("critical", 0xC0392B),
+    "Critical": ("critical", 0xC0392B),
+    "Error": ("security", 0xE67E22),
+    "Warning": ("security", 0xE67E22),
+    "Notice": ("security", 0x2874A6),
+    "Informational": (None, None),
+    "Debug": (None, None),
+}
+SENSITIVE = re.compile(
+    r"(?i)(?:bearer\s|-----BEGIN|://|[?&#]|(?:^|[^a-z0-9])"
+    r"(?:pass(?:word|wd)?|pwd|token|secret|credential|(?:api|access|private)[._ -]?key|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)|\.ssh|\.aws|\.gnupg|\.env|\.netrc|\.npmrc|"
+    r"shadow|htpasswd|pem|p12|pfx)(?:$|[^a-z0-9])|"
+    r"(?:mfa\.)?[\w-]{20,}\.[\w-]{6,}\.[\w-]{20,}|[A-Za-z0-9_+=-]{32,})"
+)
+
+
+class StartupError(RuntimeError):
+    pass
+
+
+def load_config(path):
+    try:
+        with path.open("rb") as file:
+            data = tomllib.load(file)
+        ids = data["discord"]
+        settings = data["service"]
+        required_ids = ("application_id", "guild_id", "authorized_user_id", *CHANNEL_KEYS)
+        if any(type(ids[key]) is not int or not 0 < ids[key] < 2**64 for key in required_ids):
+            raise ValueError
+        if len({ids[key] for key in CHANNEL_KEYS}) != len(CHANNEL_KEYS):
+            raise ValueError
+        for key in ("notice_window_seconds", "retention_days"):
+            if type(settings[key]) is not int or not 0 < settings[key] <= 86_400:
+                raise ValueError
+        try:
+            settings["investigations"] = dfir.options(data.get("investigations", {}))
+        except ValueError:
+            LOG.error("Configuration d’investigation invalide, analyses IA désactivées.")
+            settings["investigations"] = dfir.options({})
+        return ids, settings
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        raise StartupError("Configuration TOML invalide ou inaccessible.") from error
+
+
+def load_token():
+    try:
+        path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "discord_token"
+        token = path.read_text(encoding="utf-8").strip()
+    except (KeyError, OSError, UnicodeError) as error:
+        raise StartupError("Credential systemd Discord inaccessible.") from error
+    if not token:
+        raise StartupError("Credential systemd Discord vide.")
+    return token
+
+
+def parse_alert(raw):
+    if not raw:
+        return None
+    try:
+        event = json.loads(raw)
+        if not isinstance(event, dict) or not isinstance(event.get("output_fields"), dict):
+            return None
+        if not isinstance(event.get("rule"), str) or not event["rule"].strip():
+            return None
+        if event.get("priority") not in POLICY:
+            return None
+        timestamp = datetime.fromisoformat(event["time"])
+        if timestamp.utcoffset() is None:
+            return None
+        timestamp.astimezone(PARIS)
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+        return None
+    return event
+
+
+def is_path(value):
+    return isinstance(value, str) and value.startswith("/")
+
+
+def details(event, journal_host):
+    fields = event["output_fields"]
+    file_keys = ("fd.name", "fs.path.name", "fs.path.target", "fs.path.source")
+    file_path = next((fields[key] for key in file_keys if is_path(fields.get(key))), None)
+    candidates = {
+        "Règle": event["rule"],
+        "Hôte": event.get("hostname") or journal_host,
+        "Utilisateur effectif": fields.get("user.name"),
+        "UID": fields.get("user.uid"),
+        "Login UID": fields.get("user.loginuid"),
+        "Processus": fields.get("proc.name"),
+        "Exécutable": fields.get("proc.exepath") if is_path(fields.get("proc.exepath")) else None,
+        "Fichier": file_path,
+        "Conteneur": fields.get("container.name"),
+        "ID du conteneur": fields.get("container.id"),
+        "Source": event.get("source"),
+    }
+    return {label: value for label, value in candidates.items() if isinstance(value, str) or type(value) is int}
+
+
+def display_value(label, value, token):
+    if not isinstance(value, str) and type(value) is not int:
+        return None
+    value = str(value).strip()
+    if not value or value == "<NA>":
+        return None
+    if token and token in value:
+        return "[masqué]"
+    if label in {"UID", "Login UID"}:
+        return value if re.fullmatch(r"-?[0-9]{1,10}", value) else None
+    if label == "ID du conteneur" and re.fullmatch(r"[a-fA-F0-9]{12,64}", value):
+        return value
+    value = "".join(" " if unicodedata.category(char).startswith("C") else char for char in value).strip()
+    if not value:
+        return None
+    if SENSITIVE.search(unicodedata.normalize("NFKC", value)):
+        return "[masqué]"
+    value = value.translate(str.maketrans({"@": "＠", "<": "‹", ">": "›"}))
+    # 120 Unicode code points plus Markdown escaping fit under Discord's field limit.
+    return discord.utils.escape_markdown(value[:120]) + ("…" if len(value) > 120 else "")
+
+
+def make_embed(item, token):
+    event = json.loads(item["raw"])
+    priority = event["priority"]
+    local_time = datetime.fromisoformat(event["time"]).astimezone(PARIS)
+    title = "Test de notification" if item["cursor"] is None else "Alerte Falco"
+    embed = discord.Embed(title=title, colour=POLICY[priority][1])
+    embed.add_field(name="Priorité", value=priority)
+    embed.add_field(name="Date à Paris", value=local_time.isoformat(sep=" ", timespec="seconds"))
+    if priority == "Notice":
+        embed.add_field(name="Événements", value=str(item["event_count"]))
+    for label, field in details(event, item["journal_host"]).items():
+        value = display_value(label, field, token)
+        if value:
+            embed.add_field(name=label, value=value, inline=False)
+    embed.set_footer(text=f"Identifiant · {item['id']}")
+    return embed
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS checkpoint (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                cursor TEXT,
+                since_us INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                cursor TEXT UNIQUE,
+                raw TEXT NOT NULL,
+                journal_host TEXT,
+                collected_at REAL NOT NULL,
+                notification_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS outbox (
+                id TEXT PRIMARY KEY REFERENCES events(id),
+                route TEXT NOT NULL,
+                notice_key TEXT,
+                due REAL NOT NULL,
+                next_attempt REAL NOT NULL,
+                event_count INTEGER NOT NULL DEFAULT 1,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS delivery ON outbox(route, next_attempt);
+            CREATE INDEX IF NOT EXISTS notice_groups ON outbox(notice_key, due);
+            CREATE INDEX IF NOT EXISTS event_age ON events(collected_at);
+        """)
+        self.db.executescript(investigations.SCHEMA)
+
+    def close(self):
+        self.db.close()
+
+    def checkpoint(self):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO checkpoint VALUES (1, NULL, ?)", (time.time_ns() // 1_000,))
+        return self.db.execute("SELECT cursor, since_us FROM checkpoint WHERE singleton = 1").fetchone()
+
+    def collect(self, cursor, raw, journal_host, notice_window):
+        event = parse_alert(raw)
+        now = time.time()
+        with self.db:
+            if event:
+                self.store_event(cursor, raw, journal_host, event, now, notice_window)
+            if cursor is not None:
+                self.db.execute("UPDATE checkpoint SET cursor = ? WHERE singleton = 1", (cursor,))
+
+    def store_event(self, cursor, raw, journal_host, event, now, notice_window):
+        event_id = hashlib.sha256(cursor.encode("ascii")).hexdigest() if cursor is not None else uuid.uuid4().hex
+        inserted = self.db.execute(
+            """INSERT INTO events(id, cursor, raw, journal_host, collected_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO NOTHING""", (event_id, cursor, raw, journal_host, now),
+        )
+        route, _ = POLICY[event["priority"]]
+        if not inserted.rowcount or route is None:
+            return
+        notice_key = None
+        due = now
+        if event["priority"] == "Notice":
+            identity = json.dumps(details(event, journal_host), sort_keys=True)
+            notice_key = hashlib.sha256(identity.encode()).hexdigest()
+            due += notice_window
+        group = None
+        if notice_key:
+            group = self.db.execute(
+                "SELECT id FROM outbox WHERE notice_key = ? AND due > ?", (notice_key, now),
+            ).fetchone()
+        if group:
+            notification_id = group["id"]
+            self.db.execute("UPDATE outbox SET event_count = event_count + 1 WHERE id = ?", (notification_id,))
+        else:
+            notification_id = event_id
+            self.db.execute(
+                "INSERT INTO outbox(id, route, notice_key, due, next_attempt) VALUES (?, ?, ?, ?, ?)",
+                (notification_id, route, notice_key, due, due),
+            )
+        self.db.execute("UPDATE events SET notification_id = ? WHERE id = ?", (notification_id, event_id))
+
+    def pending(self, route):
+        return self.db.execute(
+            """SELECT outbox.*, events.cursor, events.raw, events.journal_host FROM outbox JOIN events USING (id)
+               WHERE route = ? AND next_attempt <= ? ORDER BY next_attempt, due, outbox.rowid LIMIT 1""",
+            (route, time.time()),
+        ).fetchone()
+
+    def retry(self, item, minimum_delay=0):
+        delay = max(minimum_delay, min(300, 2 ** min(item["attempts"] + 1, 9)))
+        with self.db:
+            self.db.execute(
+                "UPDATE outbox SET attempts = attempts + 1, next_attempt = ? WHERE id = ?",
+                (time.time() + delay, item["id"]),
+            )
+
+    def delivered(self, notification_id, channel_id=None, message_id=None, settings=None):
+        with self.db:
+            route = self.db.execute("SELECT route FROM outbox WHERE id = ?", (notification_id,)).fetchone()
+            if route is None:
+                return
+            if channel_id is not None and message_id is not None:
+                self.db.execute("""
+                    INSERT INTO notification_messages(alert_id, channel_id, message_id) VALUES (?, ?, ?)
+                """, (notification_id, str(channel_id), str(message_id)))
+            self.db.execute("DELETE FROM outbox WHERE id = ?", (notification_id,))
+            if route["route"] == "critical" and settings and settings["enabled"]:
+                _, state = investigations.enqueue(self.db, notification_id, settings, automatic=True)
+                if state == "skipped":
+                    LOG.warning("Plafond automatique atteint pour l’alerte %s.", notification_id)
+
+    def prune(self, retention_days):
+        with self.db:
+            self.db.execute(
+                """DELETE FROM events WHERE collected_at < ? AND NOT EXISTS
+                   (SELECT 1 FROM outbox WHERE id = events.notification_id)
+                   AND NOT EXISTS (SELECT 1 FROM investigations WHERE alert_id = events.id
+                                   AND (state IN ('queued', 'running') OR
+                                        (state IN ('done', 'failed') AND published_at IS NULL AND publication_failed = 0)))
+                   AND NOT EXISTS (SELECT 1 FROM investigations i JOIN events e ON e.id = i.alert_id
+                                   WHERE e.notification_id = events.id AND i.state IN ('queued', 'running'))""",
+                (time.time() - retention_days * 86_400,),
+            )
+
+
+async def collect_journal(store, settings, test_requested):
+    previous_gap = None
+    next_prune = 0
+    notice_window = settings["notice_window_seconds"]
+    with closing(Journal()) as journal:
+        cursor, since_us = store.checkpoint()
+        available, lost = journal.seek(cursor, since_us)
+        while True:
+            if lost and cursor != previous_gap:
+                LOG.warning("JOURNAL_GAP Falco : curseur introuvable, reprise au prochain événement disponible.")
+                previous_gap = cursor
+            if test_requested.is_set():
+                raw = json.dumps({
+                    "priority": "Warning", "rule": "Test de la liaison Discord", "source": "diagnostic-local",
+                    "time": datetime.now(timezone.utc).isoformat(), "output_fields": {},
+                })
+                store.collect(None, raw, None, notice_window)
+                test_requested.clear()
+                LOG.info("Notification de test mise en file.")
+            if time.monotonic() >= next_prune:
+                store.prune(settings["retention_days"])
+                next_prune = time.monotonic() + 3600
+            for _ in range(64):
+                if not available:
+                    break
+                cursor = journal.cursor()
+                store.collect(cursor, journal.field(b"MESSAGE"), journal.field(b"_HOSTNAME"), notice_window)
+                available = journal.next()
+            await asyncio.sleep(0 if available else 0.5)
+            if journal.invalidated():
+                available, lost = journal.seek(cursor, since_us)
+            elif not available:
+                available = journal.next()
+
+
+class Bot(discord.Client):
+    def __init__(self, ids, store=None, settings=None):
+        intents = discord.Intents.none()
+        intents.guilds = True
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none(), max_ratelimit_timeout=60)
+        self.ids = ids
+        self.channels_valid = None
+        self.actions = Actions(self, store.db, ids, settings) if store is not None else None
+
+    async def setup_hook(self):
+        if self.actions is not None:
+            self.add_view(self.actions.view)
+
+    def verified_channels(self, required=(0, 1, 2, 3)):
+        if not self.is_ready():
+            return ()
+        guild = self.get_guild(self.ids["guild_id"])
+        looked_up = tuple(guild.get_channel(self.ids[key]) for key in CHANNEL_KEYS) if guild else (None,) * 4
+        channels = tuple(
+            channel if isinstance(channel, discord.TextChannel) and channel.guild.id == self.ids["guild_id"] else None
+            for channel in looked_up
+        )
+        valid = all(channels)
+        if valid != self.channels_valid:
+            if valid:
+                LOG.info("Application, serveur et quatre salons Discord vérifiés.")
+            else:
+                LOG.error("Des salons Discord sont indisponibles ou extérieurs au serveur autorisé.")
+            self.channels_valid = valid
+        return channels if all(channels[index] is not None for index in required) else ()
+
+
+async def gateway(store, ids, token, settings=None):
+    delay = 2
+    while True:
+        retry_after = delay
+        # A fresh client owns its HTTP session for each initial login attempt.
+        async with Bot(ids, store, settings) as bot:
+            try:
+                await bot.login(token)
+            except discord.LoginFailure as error:
+                raise StartupError("Discord a refusé le credential du bot.") from error
+            except Exception as error:
+                if isinstance(error, discord.RateLimited):
+                    retry_after = max(delay, error.retry_after)
+                LOG.warning("Connexion initiale à Discord différée (%s).", type(error).__name__)
+            else:
+                if bot.application_id != ids["application_id"]:
+                    raise StartupError("Le credential Discord ne correspond pas à l’application configurée.")
+                async with asyncio.TaskGroup() as workers:
+                    actions = bot.actions
+                    view = actions.view if actions else None
+                    tasks = [
+                        workers.create_task(deliver(store, bot, "critical", 0, token, view, settings,
+                                                    partial(bot.verified_channels, required=(0,)))),
+                        workers.create_task(deliver(store, bot, "security", 1, token, view, settings,
+                                                    partial(bot.verified_channels, required=(1,)))),
+                    ]
+                    if actions:
+                        tasks.append(workers.create_task(actions.sync()))
+                        tasks.append(workers.create_task(investigations.supervise_publication(
+                            store.db, bot, partial(render, ids=ids), settings,
+                        )))
+                    try:
+                        await bot.connect(reconnect=True)
+                    finally:
+                        for task in tasks:
+                            task.cancel()
+                raise StartupError("La connexion Discord Gateway s’est terminée.")
+        await asyncio.sleep(retry_after)
+        delay = min(300, delay * 2)
+
+
+async def deliver(store, bot, route, channel_index, token, view=None, settings=None, channels_for_route=None):
+    verified_channels = channels_for_route or bot.verified_channels
+    while True:
+        channels = verified_channels()
+        item = store.pending(route) if channels else None
+        if item is None:
+            await asyncio.sleep(0.5)
+            continue
+        embed = make_embed(item, token)
+        channel = channels[channel_index]
+        try:
+            message = await channel.send(
+                embed=embed, nonce=item["id"][:25], allowed_mentions=discord.AllowedMentions.none(),
+                **({"view": view} if view is not None else {}),
+            )
+        except Exception as error:
+            status = error.status if isinstance(error, discord.HTTPException) else "–"
+            LOG.warning("Envoi Discord différé (%s, HTTP %s, notification %s).",
+                        type(error).__name__, status, item["id"])
+            minimum_delay = error.retry_after if isinstance(error, discord.RateLimited) else 0
+            store.retry(item, minimum_delay)
+        else:
+            store.delivered(item["id"], channel.id if view is not None else None,
+                            message.id if view is not None else None, settings)
+            LOG.info("Notification Discord envoyée (alerte %s, message %s).", item["id"], message.id)
+        await asyncio.sleep(0)
+
+
+async def run(ids, settings, token):
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    test_requested = asyncio.Event()
+    for sig, event in ((signal.SIGTERM, stop), (signal.SIGINT, stop), (signal.SIGUSR1, test_requested)):
+        loop.add_signal_handler(sig, event.set)
+    with closing(Store(STATE_PATH)) as store:
+        options = settings["investigations"]
+        tasks = {
+            asyncio.create_task(stop.wait()),
+            asyncio.create_task(collect_journal(store, settings, test_requested)),
+            asyncio.create_task(gateway(store, ids, token, options)),
+        }
+        if options["enabled"]:
+            collect = partial(evidence.collect, STATE_PATH, limit=options["context_bytes"])
+            tasks.add(asyncio.create_task(investigations.supervise(store.db, collect, options)))
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("discord").setLevel(logging.CRITICAL + 1)
+    try:
+        ids, settings = load_config(CONFIG_PATH)
+        asyncio.run(run(ids, settings, load_token()))
+    except StartupError as error:
+        LOG.error("%s", error)
+        return 1
+    except PermissionError:
+        LOG.error("Accès refusé au journal système ou à l’état local.")
+        return 1
+    except Exception as error:
+        LOG.error("Service interrompu (%s).", type(error).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

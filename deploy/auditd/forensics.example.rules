@@ -1,0 +1,20 @@
+# Add these watches to an existing audit policy. Keep global controls in the host policy.
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/security/ -p wa -k authentication_config
+-w /etc/ssh/ -p wa -k ssh_config
+-w /etc/sudoers -p wa -k sudoers
+-w /etc/sudoers.d/ -p wa -k sudoers
+-w /etc/systemd/system/ -p wa -k systemd_persistence
+-w /etc/cron.d/ -p wa -k cron_persistence
+-w /etc/crontab -p wa -k cron_persistence
+-w /var/spool/cron/ -p wa -k cron_persistence
+-w /etc/audit/ -p wa -k audit_config
+-w /etc/localtime -p wa -k time_change
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=4294967295 -k privileged_exec
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k kernel_modules
+-a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time_change
+# Review missing and optional paths before loading. Add b32 equivalents on
+# systems that support 32-bit workloads and require coverage for them.
