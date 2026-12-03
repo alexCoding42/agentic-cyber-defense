@@ -20,9 +20,11 @@ from zoneinfo import ZoneInfo
 
 import discord
 
+import audit_source
 import dfir
 import evidence
 import investigations
+import monitoring
 from discord_actions import Actions, render
 from journal import Journal
 
@@ -121,6 +123,7 @@ def load_config(path):
         except ValueError:
             LOG.error("Configuration d’investigation invalide, analyses IA désactivées.")
             settings["investigations"] = dfir.options({})
+        settings["monitoring"] = monitoring.options(data.get("monitoring", {}))
         return ids, settings
     except (OSError, KeyError, ValueError, TypeError) as error:
         raise StartupError("Configuration TOML invalide ou inaccessible.") from error
@@ -206,6 +209,15 @@ def details(event, journal_host):
         "Conteneur": fields.get("container.name"),
         "ID du conteneur": fields.get("container.id"),
         "Source": event.get("source"),
+        "Utilisateur SSH": fields.get("ssh.user"),
+        "Adresse SSH": fields.get("ssh.address"),
+        "Méthode SSH": fields.get("ssh.method"),
+        "Sujet Auditd": fields.get("audit.subject"),
+        "Opération Auditd": fields.get("audit.action"),
+        "Cible Auditd": fields.get("audit.target"),
+        "Table Netfilter": fields.get("audit.table"),
+        "Composant": fields.get("monitor.component"),
+        "État": fields.get("monitor.state"),
     }
     return {label: value for label, value in candidates.items() if isinstance(value, str) or type(value) is int}
 
@@ -236,12 +248,17 @@ def make_embed(item, token):
     event = json.loads(item["raw"])
     priority = event["priority"]
     local_time = datetime.fromisoformat(event["time"]).astimezone(PARIS)
-    title = "Test de notification" if item["cursor"] is None else "Alerte Falco"
+    raw_source = event.get("source")
+    source = {"ssh": "SSH", "auditd": "Auditd", "systemd": "Supervision"}.get(raw_source) if isinstance(raw_source, str) else None
+    title = f"Alerte {source}" if source else ("Test de notification" if item["cursor"] is None else "Alerte Falco")
     embed = discord.Embed(title=title, colour=POLICY[priority][1])
     embed.add_field(name="Priorité", value=priority)
     embed.add_field(name="Date à Paris", value=local_time.isoformat(sep=" ", timespec="seconds"))
-    if priority == "Notice":
+    if priority == "Notice" or item["event_count"] > 1:
         embed.add_field(name="Événements", value=str(item["event_count"]))
+    attempts = event["output_fields"].get("event.count")
+    if type(attempts) is int:
+        embed.add_field(name="Tentatives SSH", value=str(attempts))
     for label, field in details(event, item["journal_host"]).items():
         value = display_value(label, field, token)
         if value:
@@ -290,7 +307,17 @@ class Store:
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(events)")}
             if "hostinger_telemetry" not in columns:
                 self.db.execute("ALTER TABLE events ADD COLUMN hostinger_telemetry INTEGER NOT NULL DEFAULT 0")
-        self.db.executescript(investigations.SCHEMA)
+        self.db.executescript(investigations.SCHEMA + monitoring.SCHEMA + audit_source.SCHEMA)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(investigations)")}
+            if "completed_at" not in columns:
+                self.db.execute("ALTER TABLE investigations ADD COLUMN completed_at REAL")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS evidence_origins (
+            source TEXT NOT NULL, native_id TEXT NOT NULL,
+            alert_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            PRIMARY KEY(source,native_id)
+        )""")
 
     def close(self):
         self.db.close()
@@ -300,7 +327,7 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO checkpoint VALUES (1, NULL, ?)", (time.time_ns() // 1_000,))
         return self.db.execute("SELECT cursor, since_us FROM checkpoint WHERE singleton = 1").fetchone()
 
-    def collect(self, cursor, raw, journal_host, notice_window, *, filter_hostinger_telemetry=False):
+    def collect(self, cursor, raw, journal_host, notice_window, *, filter_hostinger_telemetry=False, journal_time=None):
         event = parse_alert(raw)
         now = time.time()
         with self.db:
@@ -309,20 +336,70 @@ class Store:
                 self.store_event(cursor, raw, journal_host, event, now, notice_window, hostinger)
             if cursor is not None:
                 self.db.execute("UPDATE checkpoint SET cursor = ? WHERE singleton = 1", (cursor,))
+            if journal_time is not None:
+                self.db.execute("UPDATE source_health SET last_seen=? WHERE component='Collecte Falco'", (journal_time,))
 
-    def store_event(self, cursor, raw, journal_host, event, now, notice_window, hostinger):
-        event_id = hashlib.sha256(cursor.encode("ascii")).hexdigest() if cursor is not None else uuid.uuid4().hex
+    def derived(self, native_id, event, proofs=(), *, batch=None, correlate=False):
+        source = event["source"]
+        event_id = hashlib.sha256(f"{source}\0{native_id}".encode()).hexdigest()
+        existing = self.db.execute("SELECT alert_id FROM evidence_origins WHERE source=? AND native_id=?",
+                                   (source, native_id)).fetchone()
+        target = existing[0] if existing else self.correlated_falco(event) if correlate else None
+        created = False
+        if target is None:
+            wall_time = time.time()
+            created = self.store_event(
+                None, json.dumps(event), None, event, wall_time, 0, False, event_id=event_id, batch=batch,
+            )
+            target = event_id
+        self.db.execute("INSERT OR IGNORE INTO evidence_origins VALUES (?,?,?)", (source, native_id, target))
+        self.attach_evidence(target, source, native_id, proofs)
+        return created
+
+    def attach_evidence(self, target, source, native_id, proofs):
+        self.db.executemany("INSERT OR IGNORE INTO event_evidence VALUES (?,?,?,?)",
+                            ((target, source, f"{native_id}:{key}", raw) for key, raw in proofs))
+
+    def correlated_falco(self, event):
+        fields = event["output_fields"]
+        operation, path = fields.get("evt.type"), fields.get("fd.name")
+        pid, uid = fields.get("proc.pid"), fields.get("user.uid")
+        if not operation or not path or pid is None or uid is None:
+            return None
+        matches = self.db.execute("""
+            SELECT id FROM events
+            WHERE collected_at>=? AND cursor IS NOT NULL AND hostinger_telemetry=0
+              AND raw ->> '$.rule' IN ('Falco Configuration Tampering','SSH Authorized Keys Modification')
+              AND raw ->> '$.priority' IN ('Critical','Alert','Emergency')
+              AND abs((julianday(raw ->> '$.time') - julianday(?))*86400.0) <= 1
+              AND raw ->> '$.output_fields."proc.pid"' = ?
+              AND raw ->> '$.output_fields."user.uid"' = ?
+              AND raw ->> '$.output_fields."evt.type"' = ?
+              AND ? IN (raw ->> '$.output_fields."fd.name"', raw ->> '$.output_fields."fs.path.name"',
+                        raw ->> '$.output_fields."fs.path.target"', raw ->> '$.output_fields."fs.path.source"')
+            LIMIT 2
+        """, (time.time() - 30, event["time"], pid, uid, operation, path)).fetchall()
+        return matches[0][0] if len(matches) == 1 else None
+
+    def store_event(self, cursor, raw, journal_host, event, now, notice_window, hostinger, *, event_id=None, batch=None):
+        if event_id is None:
+            event_id = hashlib.sha256(cursor.encode("ascii")).hexdigest() if cursor is not None else uuid.uuid4().hex
         inserted = self.db.execute(
             """INSERT INTO events(id, cursor, raw, journal_host, collected_at, hostinger_telemetry)
                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
             (event_id, cursor, raw, journal_host, now, hostinger),
         )
         route, _ = POLICY[event["priority"]]
-        if not inserted.rowcount or hostinger or route is None:
-            return
+        if not inserted.rowcount:
+            return False
+        if hostinger or route is None:
+            return True
         notice_key = None
         due = now
-        if event["priority"] == "Notice":
+        if batch is not None:
+            notice_key = hashlib.sha256(json.dumps([event["source"], event["priority"], batch]).encode()).hexdigest()
+            due += 3
+        elif event["priority"] == "Notice" and notice_window:
             identity = json.dumps(details(event, journal_host), sort_keys=True)
             notice_key = hashlib.sha256(identity.encode()).hexdigest()
             due += notice_window
@@ -341,6 +418,7 @@ class Store:
                 (notification_id, route, notice_key, due, due),
             )
         self.db.execute("UPDATE events SET notification_id = ? WHERE id = ?", (notification_id, event_id))
+        return True
 
     def pending(self, route):
         return self.db.execute(
@@ -384,18 +462,39 @@ class Store:
                                    WHERE e.notification_id = events.id AND i.state IN ('queued', 'running'))""",
                 (time.time() - retention_days * 86_400,),
             )
+            cutoff = time.time() - retention_days * 86_400
+            self.db.execute("DELETE FROM ssh_attempts WHERE at < ?", (cutoff,))
+            self.db.execute("DELETE FROM ssh_bursts WHERE notified_at < ?", (cutoff,))
 
 
 async def collect_journal(store, settings, test_requested):
+    monitors = settings.get("monitoring", monitoring.DEFAULTS)
+    while True:
+        try:
+            await follow_falco(store, settings, test_requested, monitors)
+        except OSError:
+            if not monitors["health_enabled"]:
+                raise
+            with store.db:
+                monitoring.transition(store, "Collecte Falco", "unavailable", "lecture journald indisponible", monitors)
+            await asyncio.sleep(5)
+
+
+async def follow_falco(store, settings, test_requested, monitors):
     previous_gap = None
     next_prune = 0
     notice_window = settings["notice_window_seconds"]
     with closing(Journal()) as journal:
         cursor, since_us = store.checkpoint()
         available, lost = journal.seek(cursor, since_us)
+        with store.db:
+            monitoring.transition(store, "Collecte Falco", "healthy", "lecture journald disponible", monitors)
         while True:
             if lost and cursor != previous_gap:
                 LOG.warning("JOURNAL_GAP Falco : curseur introuvable, reprise au prochain événement disponible.")
+                if monitors["health_enabled"]:
+                    with store.db:
+                        monitoring.gap(store, "Collecte Falco", cursor, monitors)
                 previous_gap = cursor
             if test_requested.is_set():
                 raw = json.dumps({
@@ -415,6 +514,7 @@ async def collect_journal(store, settings, test_requested):
                 store.collect(
                     cursor, journal.field(b"MESSAGE"), journal.field(b"_HOSTNAME"), notice_window,
                     filter_hostinger_telemetry=settings["filter_hostinger_telemetry"],
+                    journal_time=journal.realtime() / 1e6,
                 )
                 available = journal.next()
             await asyncio.sleep(0 if available else 0.5)
@@ -538,6 +638,28 @@ async def run(ids, settings, token):
             asyncio.create_task(collect_journal(store, settings, test_requested)),
             asyncio.create_task(gateway(store, ids, token, options)),
         }
+        monitors = settings.get("monitoring", monitoring.DEFAULTS)
+        with store.db:
+            for name, enabled in (
+                ("Collecte SSH", monitors["ssh_enabled"]),
+                ("Collecte Auditd", monitors["audit_enabled"]),
+                ("Collecte systemd", monitors["health_enabled"]),
+                *((name, monitors["health_enabled"]) for name in monitoring.UNITS.values()),
+            ):
+                if not enabled:
+                    monitoring.transition(store, name, "disabled", "contrôle désactivé", monitors)
+        if monitors["ssh_enabled"]:
+            tasks.add(asyncio.create_task(monitoring.follow_journal(
+                store, "Collecte SSH", (b"_SYSTEMD_UNIT=ssh.service", b"_SYSTEMD_UNIT=sshd.service"),
+                monitoring.collect_ssh, monitors,
+            )))
+        if monitors["health_enabled"]:
+            tasks.add(asyncio.create_task(monitoring.follow_journal(
+                store, "Collecte systemd", b"_PID=1", monitoring.collect_unit, monitors,
+            )))
+            tasks.add(asyncio.create_task(monitoring.check_units(store, monitors)))
+        if monitors["audit_enabled"]:
+            tasks.add(asyncio.create_task(audit_source.follow(store, monitors)))
         if options["enabled"]:
             collect = partial(evidence.collect, STATE_PATH, limit=options["context_bytes"])
             tasks.add(asyncio.create_task(investigations.supervise(store.db, collect, options)))

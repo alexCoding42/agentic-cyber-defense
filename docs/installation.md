@@ -16,7 +16,7 @@ sudo install -D -m 0644 deploy/falco/falco-modern-bpf.service.d/99-journal.conf 
 falco -c /etc/falco/falco.yaml -V deploy/falco/04-local-tampering.yaml
 ```
 
-Ensure the journal receives kernel audit events with `_TRANSPORT=audit`. Review [the generic Auditd rules](../deploy/auditd/forensics.example.rules) against the host's audit policy and load local equivalents through its existing procedure. Check watched paths and architecture coverage before applying them. The collector can continue if audit context is unavailable.
+Review [the generic Auditd rules](../deploy/auditd/forensics.example.rules) against the approved host audit policy. Check watched paths and architecture coverage before changing any rules. Mission 07 can read `/var/log/audit/audit.log` and its numbered rotations directly. The reader is opt-in. Follow the [separate access review](operations.md#optional-auditd-access) before granting it read access. When journald receives `_TRANSPORT=audit`, it can still provide context for investigations.
 
 ## 2. Install the application
 
@@ -26,7 +26,7 @@ Create the collector account once. The service uses this account and receives `s
 sudo adduser --system --group --no-create-home agentic-defense
 sudo install -d -m 0755 /opt/agentic-cyber-defense /opt/agentic-defense-ai/bin \
   /opt/agentic-defense-ai/codex-resources
-sudo install -m 0644 main.py journal.py dfir.py evidence.py investigations.py discord_actions.py \
+sudo install -m 0644 main.py journal.py dfir.py evidence.py investigations.py discord_actions.py monitoring.py audit_source.py \
   /opt/agentic-cyber-defense/
 sudo install -m 0644 codex_worker.py dfir.py /opt/agentic-defense-ai/
 sudo python3.12 -m venv /opt/agentic-cyber-defense/venv
@@ -97,3 +97,7 @@ Set `enabled = true` in the `[investigations]` table only after preflight and si
 sudo systemctl enable --now agentic-cyber-defense.service
 systemctl is-active falco-modern-bpf.service agentic-defense-ai.socket agentic-cyber-defense.service
 ```
+
+## 5. Enable the additional sources
+
+Enable `ssh_enabled` and `health_enabled` in the existing `[monitoring]` table after checking the SSH and systemd journal sources. Enable `audit_enabled` only after confirming the collector can read the audit trail without write access. First startup starts each new reader at the current position. It keeps the existing Falco cursor and Hostinger setting. Use the [operations guide](operations.md#staged-upgrade-and-rollback) to apply and verify a change to an existing deployment.

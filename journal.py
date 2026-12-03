@@ -53,7 +53,9 @@ class Journal:
             checked(SYSTEMD.sd_journal_get_usage(self.handle, byref(usage)))
             if not usage.value:
                 raise PermissionError("Le journal système est vide ou inaccessible.")
-            checked(SYSTEMD.sd_journal_add_match(self.handle, match, 0))
+            # Matches on the same journal field are alternatives (ssh.service or sshd.service).
+            for expression in (match,) if isinstance(match, bytes) else match:
+                checked(SYSTEMD.sd_journal_add_match(self.handle, expression, 0))
             checked(SYSTEMD.sd_journal_set_data_threshold(self.handle, data_threshold))
             checked(SYSTEMD.sd_journal_get_fd(self.handle))  # Initialize notifications for process().
         except BaseException:

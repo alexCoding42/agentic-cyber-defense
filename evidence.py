@@ -10,6 +10,7 @@ from pathlib import Path
 
 from dfir import AnalysisError, encode
 from journal import FALCO_UNIT, Journal
+from monitoring import RULES as MONITOR_RULES
 
 WINDOW = 300
 SCAN_LIMIT = 256
@@ -17,6 +18,9 @@ FIELDS = {
     "proc.pid": "pid", "proc.ppid": "ppid", "user.uid": "uid", "user.loginuid": "loginuid",
     "proc.name": "process", "proc.exepath": "exe", "container.id": "container",
     "fd.name": "path", "fs.path.name": "path", "fs.path.target": "target", "fs.path.source": "origin",
+    "ssh.address": "adresse", "ssh.user": "compte", "ssh.method": "methode", "event.count": "tentatives",
+    "audit.subject": "sujet", "audit.action": "operation", "audit.table": "table",
+    "monitor.component": "composant", "monitor.state": "etat",
 }
 AREAS = ("/dev/shm", "/tmp", "/var/tmp", "/etc", "/usr/bin", "/usr/sbin", "/bin", "/home", "/root")
 RULES = {"Execution from /dev/shm", "Terminal shell in container", "Write below etc",
@@ -45,7 +49,7 @@ def metadata(raw):
     result = {}
     for key, name in FIELDS.items():
         value = raw.get(key)
-        if name in {"pid", "ppid", "uid", "loginuid"}:
+        if name in {"pid", "ppid", "uid", "loginuid", "tentatives"}:
             value = integer(value)
         elif not isinstance(value, str) or not 1 <= len(value) <= 512 or value in {"host", "<NA>"}:
             continue
@@ -206,6 +210,9 @@ def collect(state_path, investigation_id, alert_id, limit, rows=journal_rows, sn
             WHERE e.id = ?
         """, (origin["notification_id"],)).fetchone()
         event, seed = falco(origin["raw"])
+        linked = db.execute("""
+            SELECT source,count(*) FROM event_evidence WHERE alert_id=? GROUP BY source
+        """, (alert_id,)).fetchall()
         seconds = datetime.fromisoformat(event["time"]).timestamp()
         nearby = db.execute("""
             SELECT id, cursor, raw FROM events WHERE id != ? AND julianday(raw ->> '$.time')
@@ -219,14 +226,20 @@ def collect(state_path, investigation_id, alert_id, limit, rows=journal_rows, sn
     for row in [origin, *nearby[:64]]:
         alert, values = falco(row["raw"])
         rule = alert["rule"]
-        action = rule if rule in RULES else context.alias("règle", rule[:512])
+        derived_sources = {"ssh": "SSH", "auditd": "Auditd", "systemd": "Supervision"}
+        raw_source = alert.get("source")
+        source = "Falco" if row["cursor"] is not None else derived_sources.get(str(raw_source), "diagnostic synthétique")
+        known_rules = RULES if row["cursor"] is not None else MONITOR_RULES
+        action = rule if rule in known_rules else context.alias("règle", rule[:512])
         timestamp = datetime.fromisoformat(alert["time"]).timestamp()
-        source = "Falco" if row["cursor"] is not None else "diagnostic synthétique"
         reference = {"source": source, "alert_id": row["id"]}
         if row["id"] == alert_id:
             context.append(source, timestamp, action, values | {"priorite": alert["priority"]}, reference)
         else:
             candidates.append((correlates(seed, values), timestamp, source, action, values, reference))
+    for source, count in linked:
+        context.append(source, seconds, "preuves originales conservées localement", {"nombre": count},
+                       {"source": source, "alert_id": alert_id})
     sources = SOURCES
     if seed.get("pid"):
         sources += ((f"_PID={seed['pid']}".encode(), "journald"),)

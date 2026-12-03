@@ -18,7 +18,7 @@ sudo journalctl -u agentic-cyber-defense.service -g JOURNAL_GAP
 | Discord delivery or commands unavailable | Verify the application ID, channel type and guild, permissions, and network access. Run slash commands as the configured member in the assistant channel. |
 | Investigation reports a sandbox error | Verify the socket, worker unit, pinned Codex binary and sandbox helper, and resolver mount. Run the preflight in the installation guide. |
 | Investigation reports an authentication error | Arrange a maintenance window, stop the socket and wait for any active worker to exit, then repeat device sign-in under the worker's systemd identity. Resume the socket and recheck preflight. |
-| Investigation has little evidence | Check journal retention, audit-event availability in journald and whether events overlap the alert time and process metadata. |
+| Investigation has little evidence | Check journal retention, the optional Auditd reader and whether events overlap the alert time or process metadata. |
 
 With approval to post a synthetic alert to Discord, run `sudo systemctl kill --kill-whom=main --signal=SIGUSR1 agentic-cyber-defense.service`. This queues the built-in diagnostic for the security-alerts channel.
 
@@ -69,7 +69,199 @@ The collector stores the raw Falco JSON, the classification and the journal chec
 | Production activation | The collector restarted with the option enabled at 15:37 UTC. The SQLite schema migration and Discord channel verification succeeded. |
 | Other execution from `/dev/shm` | Discord accepted the 15:37:15 UTC notification for an unprivileged copy of `true`. |
 | Same path pattern with different context | Discord accepted the notification for an unprivileged `true` named `f` in an `hstgr.XXXXXX` directory. The event had a different UID and ancestry. Both control paths were removed. |
-| Natural Hostinger execution after activation | Waiting for the next scheduled execution. |
+| Natural Hostinger execution after activation | At 16:29:10 UTC Falco emitted the expected alert for `/dev/shm/hstgr.c1bjHp/f`. SQLite retained the byte-identical JSON and marked it as known. No Discord outbox entry, message, send log or investigation was recorded. The deployed `/report` handler returned a separate count of one using the production database with the Discord response mocked. |
+
+A read-only hash of the running executable for that observation was `9e6e1e2dee8e797916a1db04b8d9291f4fb273ad0b895a740ee49c24d0a788b5`. This is a forensic sample for one run. The profile does not validate the executable digest, and no supplier digest was available.
+
+## Mission 07 — Coverage extensions
+
+Falco keeps its existing notification policy and cursor. The additional readers have their own cursors and are disabled until enabled in `[monitoring]`. The collector keeps normalized events, original evidence, prior cursor positions, active health state and queue state in SQLite. An SSH failure before the threshold is kept locally as evidence. Auditd records are grouped by their timestamp and serial, with a quiet period for records without an end marker. The reader resumes by device, inode, offset and a short comparison of preceding bytes. It follows numeric rotations and reports missing or truncated data. One uniquely matched Falco alert absorbs related Auditd evidence when the time, operation, precise target path, PID and effective UID agree.
+
+| Source | Detection and default routing |
+| --- | --- |
+| SSH via Journald | Successful OpenSSH logins are `Notice`. Failed authentications are counted across users per address with a rolling threshold of five in five minutes and at most one alert within that window per address. Preliminary “Invalid user” lines do not count as separate failures. Success metadata includes user, source address and authentication method when present. |
+| Auditd identity, sudoers and persistence | Successful account or group operations and confirmed changes to identity files, cron, and systemd configuration are `Warning`. Confirmed sudoers changes and explicit grants of sensitive privileges are `Critical`. A successful write-open without a confirmed change produces a separate `Warning`. Failed audit operations do not become confirmed changes. |
+| Auditd firewall and logging | Confirmed changes to watched UFW configuration and covered Netfilter operations are `Warning`. Matching Netfilter operations for one PID, command, table and family share a short notification batch. Confirmed changes to watched logging settings and destructive operations on watched log paths are `Critical`. The current host policy determines which paths can produce evidence. |
+| systemd and local health | Trusted PID 1 events and a bounded periodic query track Falco, Auditd, Journald and the worker socket. Falco is also checked through its existing loopback health endpoint. Falco and Auditd stops or verified failures are `Critical`. Collection failures and cursor gaps are `Warning`, and recovery is a `Notice`. The collector emits one notification per outage severity and one on recovery. |
+| Falco and Hostinger | The existing Falco policy and exact opt-in Hostinger match continue to apply. |
+
+Critical notifications remain eligible for automatic investigation after delivery under the existing rate limit. Warning investigations are available on request. `/status` distinguishes component failures and work currently retried from previous gaps or failures. A listening worker socket confirms socket availability. Authentication and the remote service are verified through investigation outcomes. `/report` shows totals by priority and source, the known Hostinger count, completed investigations, and acknowledgements. Existing slash commands, buttons, authorization and credential handling apply to the added detections.
+
+### Optional Auditd access
+
+On the target VPS, `systemd-journald-audit.socket` is disabled and the journal query for `_TRANSPORT=audit` returned zero entries. `/var/log/audit` is owned by `root:adm`, and the collector cannot read its files with its current supplementary groups.
+
+Proposed access for review is a dedicated `acd-audit-read` group, a named read/search ACL on `/var/log/audit`, named read ACLs on the regular `audit.log` files, and a default ACL on the directory for rotation. Keep the existing group and ACL entries. Scope the supplementary group to a drop-in for `agentic-cyber-defense.service` and keep `systemd-journal` in its effective groups. The worker receives no such access. This would give the collector read access to raw audit records, including sensitive data, for the lifetime of the permission.
+
+Before approval, record the exact paths, existing ACLs and modes, proposed commands and rollback. Verify a rotation under the effective service identity in a controlled test, including preservation of `adm` access and denial of writes. If a rotation fails this test, leave the Auditd reader disabled. The other sources can be enabled independently.
+
+### Staged upgrade and rollback
+
+1. Review the selected revision and test the additive SQLite migration on a protected copy. Verify the Falco cursor, Hostinger classification, existing alerts, queues and foreign keys before and after the migration.
+2. While the existing collector is running, back up the five Python files being replaced and its current TOML to a root-only directory. Use the online SQLite backup and integrity-check commands below. Preserve the active Discord credential and use the credential-handling procedure in the installation guide for a separate, controlled restore.
+3. In an approved window, install the two new Python modules and the five updated Python files. Enable SSH and health first. Verify the Falco rule, Hostinger setting, Gateway channels, the new journal status, and resource usage. Enable Auditd in a second step after the access and controlled rotation checks. Verify the first natural rotation from the saved checkpoint. The collector restart may delay notifications until it reconnects and resumes its cursor.
+4. To withdraw only a reader, disable its setting and restart the collector. For a code rollback, restore the previous Python and TOML files and restart only the collector. The additive SQLite migration permits the previous application to continue using the current database. Keep the current database instead of restoring the older backup for a routine rollback. Revert any separately approved Auditd permissions from their own saved state.
+
+#### First upgrade on the reference VPS
+
+These commands are proposed for approval. Run them from the reviewed Mission 07 worktree. The targets are the five existing Python modules in `/opt/agentic-cyber-defense`, two new modules in that directory, and `/etc/agentic-cyber-defense/config.toml`. Restart only the collector. Keep its temporary notification outage within the approved window.
+
+```bash
+set -euf
+app=/opt/agentic-cyber-defense
+config=/etc/agentic-cyber-defense/config.toml
+state=/var/lib/agentic-cyber-defense/events.sqlite3
+prior="main.py journal.py discord_actions.py evidence.py investigations.py"
+backup_dir=$(sudo mktemp -d /root/acd-mission-07.XXXXXXXX)
+sudo test ! -e "$app/monitoring.py"
+sudo test ! -e "$app/audit_source.py"
+for file in $prior; do sudo cp -a -- "$app/$file" "$backup_dir/"; done
+sudo cp -a -- "$config" "$backup_dir/config.toml"
+sudo sqlite3 -readonly "$state" ".backup '$backup_dir/events.sqlite3'"
+test "$(sudo sqlite3 -readonly "$backup_dir/events.sqlite3" 'PRAGMA integrity_check;')" = ok
+
+sudo /usr/bin/python3 -I -B - "$backup_dir" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+
+where = Path(sys.argv[1])
+original = (where / "config.toml").read_text()
+data = tomllib.loads(original)
+assert "monitoring" not in data
+updated = original.rstrip() + "\n\n[monitoring]\nssh_enabled = true\nhealth_enabled = true\naudit_enabled = false\n"
+new = tomllib.loads(updated)
+assert new.pop("monitoring") == {"ssh_enabled": True, "health_enabled": True, "audit_enabled": False}
+assert new == data
+(where / "config.next.toml").write_text(updated)
+PY
+
+printf 'Protected backup: %s\n' "$backup_dir"
+sudo install -o root -g root -m 0644 $prior monitoring.py audit_source.py "$app/"
+sudo install -o root -g agentic-defense -m 0640 "$backup_dir/config.next.toml" "$config"
+sudo systemctl restart agentic-cyber-defense.service
+sudo systemctl is-active agentic-cyber-defense.service falco-modern-bpf.service auditd.service
+```
+
+Check the restarted collector journal for Discord channel verification and `/status` for current source availability. Compare CPU, memory, and disk usage against the baseline. Verify an observed SSH success and the next natural Hostinger event. Use captured or synthesized events for failure scenarios.
+
+For application rollback, use the displayed backup directory. Restore the original five files and TOML, archive the two new files, then restart the collector. The live SQLite database remains in place. Restoring an older snapshot for a database incident is a separate operation and can lose alerts received since the backup.
+
+```bash
+for file in $prior; do sudo cp -a -- "$backup_dir/$file" "$app/"; done
+sudo cp -a -- "$backup_dir/config.toml" "$config"
+sudo mv -- "$app/monitoring.py" "$app/audit_source.py" "$backup_dir/"
+sudo systemctl restart agentic-cyber-defense.service
+sudo systemctl is-active agentic-cyber-defense.service falco-modern-bpf.service auditd.service
+```
+
+#### Optional access change on the reference VPS
+
+These are proposed commands for separate approval. The existing beginning state has `root:adm` ownership, no extended ACL on the directory or active file, and no collector drop-in. Recheck that state, including all numbered files, before applying. This change gives the collector access to sensitive raw records and requires a collector restart to adopt the group. Auditd continues running.
+
+```bash
+set -eu
+audit_acl_backup=$(sudo mktemp -d /root/acd-mission-07-acl.XXXXXXXX)
+sudo test ! -e /etc/systemd/system/agentic-cyber-defense.service.d/07-audit-read.conf
+if getent group acd-audit-read >/dev/null; then exit 1; fi
+sudo sh -euc '
+  umask 077
+  getfacl -p /var/log/audit > "$1/acl"
+  find /var/log/audit -maxdepth 1 -regextype posix-extended -type f \
+    -regex "/var/log/audit/audit[.]log([.][0-9]+)?" -exec getfacl -p {} + >> "$1/acl"
+' sh "$audit_acl_backup"
+sudo groupadd --system acd-audit-read
+sudo setfacl -m g:acd-audit-read:r-x,d:g:acd-audit-read:r-x /var/log/audit
+sudo find /var/log/audit -maxdepth 1 -regextype posix-extended -type f \
+  -regex '/var/log/audit/audit[.]log([.][0-9]+)?' -exec setfacl -m g:acd-audit-read:r-- {} +
+sudo mkdir -p /etc/systemd/system/agentic-cyber-defense.service.d
+printf '[Service]\nSupplementaryGroups=acd-audit-read\n' | \
+  sudo tee /etc/systemd/system/agentic-cyber-defense.service.d/07-audit-read.conf >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl restart agentic-cyber-defense.service
+sudo systemctl show agentic-cyber-defense.service -p SupplementaryGroups
+printf 'Protected ACL backup: %s\n' "$audit_acl_backup"
+```
+
+Keep `audit_enabled = false` until the service credentials can read the active file and its archives with write access denied. Verify ACL inheritance with a controlled rotation. Enabling the collector option requires a separate approved restart. Verify the first natural rotation after enabling the reader. Roll back by setting `audit_enabled = false` in the TOML, archiving `07-audit-read.conf` in the ACL backup directory, and removing the added ACLs. Use the saved ACL snapshot after checking the state of any newly rotated files. An unused system group can remain after removing all access grants.
+
+```bash
+sudo mv -- /etc/systemd/system/agentic-cyber-defense.service.d/07-audit-read.conf "$audit_acl_backup/"
+sudo setfacl -k /var/log/audit
+sudo find /var/log/audit -maxdepth 1 -regextype posix-extended -type f \
+  -regex '/var/log/audit/audit[.]log([.][0-9]+)?' -exec setfacl -x g:acd-audit-read {} +
+sudo setfacl --restore="$audit_acl_backup/acl"
+sudo systemctl daemon-reload
+sudo systemctl restart agentic-cyber-defense.service
+```
+
+### Auditd access verification
+
+On 2 December 2026 at 18:00 UTC, the scoped Auditd read access was applied. The successful pre-change ACL backup is `/root/acd-mission-07-acl.JUBZ1rye/acl`. The initial attempt rolled back after the test omitted the collector's primary group from its expected supplementary set. The corrected test compared the runtime group set with its pre-change value plus `acd-audit-read`.
+
+The collector's effective credentials in its mount namespace could read the active file and four rotations. The same credentials could not write those files or the directory. The account outside the service remained unable to read the audit file. The worker received no supplementary group. The collector verified Discord after its restart and Falco and Auditd retained their process IDs.
+
+A controlled rotation using synthetic data and the applied ACL preserved read access for the collector and `adm` without write access. The temporary files were removed. The active Auditd inode remained unchanged during those access checks. The first natural rotation is verified below. The Auditd reader stayed disabled throughout this access check and had no checkpoint.
+
+### Detection rules for separate review
+
+The installed host Auditd policy already watches account files, sudoers, `/etc/cron.d`, `/etc/crontab`, `/var/spool/cron`, `/etc/systemd/system`, `/etc/ufw` and `/etc/audit`. For the next rules review, start with the actual journald and rsyslog config files and drop-in directories. Add existing periodic cron directories or the system-level user-unit directory only after checking their coverage on the target. For log deletion or truncation, consider success-only syscall rules limited to the specific audit, authentication and journal paths. A broad write watch on a live journal directory would also record routine appends. Assess rotation noise using actual retained records before enabling a rule.
+
+On the reference VPS, this candidate extends the stable container-only Falco stream-redirection signal to known shell binaries on the host. A match is a signal for review. The extra shell predicate leaves commands with other process identities and behaviors outside the coverage.
+
+```yaml
+- rule: Host Shell Stream Redirected to Network
+  desc: Detect a host shell redirecting a standard stream to an IP socket.
+  condition: >
+    dup and container.id = host and shell_procs
+    and evt.rawres in (0, 1, 2) and fd.type in (ipv4, ipv6)
+  output: >
+    Host shell stream redirected to network |
+    proc_exepath=%proc.exepath process=%proc.name parent=%proc.pname
+    user=%user.name uid=%user.uid connection=%fd.name evt_type=%evt.type
+  priority: WARNING
+  source: syscall
+  tags: [host, process, network]
+```
+
+This candidate is documentation only. Falco 0.45.2 accepted it in an isolated dry-run with the installed stable rules and container extractor. Activation and signal validation remain separate.
+
+### First rollout evidence
+
+On 2 December 2026 at 17:12 UTC, the collector restarted with SSH and health enabled. The installed files matched the reviewed worktree. The config and database backup at `/root/acd-mission-07.9sAaXKMw` include an integrity-checked SQLite snapshot. Falco and Auditd retained their process IDs. The collector verified Discord and its four configured channels. Both new journal readers opened successfully. At the initial check, the collector reported zero restarts and zero warning or error lines. The Auditd reader had no checkpoint and no read permission was granted.
+
+The installed SSH reader, exercised with the collector's effective journal permissions and isolated SQLite, recognized 62 historical successes and created 62 local security queue entries. The deployed report and status handlers were tested on the live database with mocked Discord responses. The existing Codex sandbox preflight passed through its socket without a model request.
+
+| Collector sample | CPU over 20 seconds, one core | Memory | SQLite and WAL |
+| --- | ---: | ---: | ---: |
+| Before the extension | 0.17% | 33.2 MiB | 328 KiB |
+| After activation | 0.54% | 34.6 MiB | 409 KiB |
+
+The archive and active journals occupied 314.6 MiB in both samples. No production Falco or Auditd rules, service permissions, credential files, worker files, or dependencies changed. Recheck resource use after a representative workload and after any later Auditd activation.
+
+At 17:37:33 UTC a natural Hostinger run was classified as known by the upgraded collector. SQLite preserved the Falco JSON exactly. No Discord queue entry, message, send log, or investigation was recorded. SQLite quick integrity checking passed. The initial 30-minute watch recorded no new SSH login. Four subsequent real SSH logins between 17:55:04 and 17:56:21 UTC each produced a delivered Notice in the configured Discord security channel. The original journald message matched its SQLite evidence, and the collector send log matched the stored Discord receipt for all four.
+
+### Auditd activation evidence
+
+On 3 December 2026 at 16:29 UTC, the collector restarted with `audit_enabled = true`. The integrity-checked configuration and SQLite backup is in `/root/acd-mission-07-audit-enable.MxkB3HDK`. Falco and Auditd retained their process IDs. The collector verified its Discord channels. The first cursor started at the active log tail and advanced as new records arrived, with no reported gap. This startup check did not produce a real Auditd alert. An in-memory replay with the installed code and the collector identity grouped 32,831 events from two real archives, resulting in 308 Warning alerts, 1,232 retained raw records and 308 local security queue entries. The replay made no Discord call. The regression suite also covers the Critical route and automatic investigation handoff.
+
+| Collector sample | CPU over 20 seconds, one core | Memory | SQLite and WAL |
+| --- | ---: | ---: | ---: |
+| SSH and health | 0.54% | 34.6 MiB | 409 KiB |
+| SSH, health and Auditd | 0.87% | 34.8 MiB | 1,056 KiB |
+
+The first natural rotation after activation was observed at 16:50 UTC. The previous inode became `audit.log.1` and the collector advanced to the new inode without recording a gap. The collector could read both files and could not write either. Both files retained `adm` ownership. The stored resume bytes matched the new file exactly, and SQLite `quick_check` passed. Falco, Auditd, the collector and the Codex socket remained active. A natural Hostinger event at 16:34 UTC was also classified as known without a notification after Auditd activation.
+
+For an Auditd-only rollback, restore the saved `config.toml` and restart only the collector. Keep the current SQLite database and its evidence. The ACL withdrawal procedure is separate.
+
+### Evidence and remaining coverage
+
+- Historical replay of 169,771 Auditd records grouped them into 70,283 events and found 741 detection candidates, including 723 Netfilter records. SSH replay recognized 62 successful events from the trusted OpenSSH unit and executable. There were no SSH failure matches in that sample.
+- The SQLite migration succeeded twice on a protected copy of the running state. It preserved 28 events, 15 delivery receipts, six investigations, the Hostinger marker and the Falco cursor. Integrity and foreign-key checks passed. The copy was removed.
+- The local systemd probes and existing Falco endpoint were exercised on the VPS. The regression suite passed 42 tests and skipped the optional native journal fixture. Rotation, outage, threshold, linked evidence and Discord interaction tests use isolated fixtures. The first rollout enabled SSH and component health. A second approved rollout enabled the Auditd reader after the ACL and controlled rotation checks.
+- Existing audit watches do not prove coverage for all cron directories, user units, journald and rsyslog configurations, or deletions of journal files. Any additional watches need a separate approved change. A missing cursor or a rewritten audit trail shows a continuity loss. It may not identify which process caused it.
+- The installed Falco stream-redirection rule applies to containers. The installed outbound SSH rule covers a limited host case on selected ports. A host-only variant of the stable redirection rule can be reviewed and validated separately from this collector change. [Falco default rules](https://falco.org/docs/reference/rules/default-rules/)
+- The audit-file reader supports the target host's raw local format, plain numbered rotations and x86-64 or compat x86 syscall identities. The bounded cross-source match favors separate alerts when the evidence is ambiguous. A same-context replacement of the Hostinger payload remains a classifier limitation.
 
 ## Back up
 

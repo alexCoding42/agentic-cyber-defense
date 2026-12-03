@@ -22,3 +22,16 @@ context_bytes = 16384
 automatic_per_hour = 6
 analysis_attempts = 2
 publication_attempts = 3
+
+[monitoring]
+# Enable these collectors independently after verifying the source access.
+ssh_enabled = false
+audit_enabled = false
+health_enabled = false
+ssh_failure_threshold = 5
+ssh_window_seconds = 300
+health_interval_seconds = 60
+ssh_priority = "Notice"
+audit_priority = "Warning"
+maintenance_priority = "Notice"
+sensitive_groups = ["sudo", "adm", "docker", "lxd", "systemd-journal"]

@@ -13,6 +13,12 @@ from dfir import ID
 from investigations import enqueue
 
 LOG = logging.getLogger("agentic-cyber-defense")
+HEALTH_STATES = {
+    "healthy": "disponible", "unhealthy": "dégradé", "stopped": "arrêté", "failed": "en échec",
+    "unavailable": "inaccessible", "unknown": "inconnu", "disabled": "désactivé",
+}
+REPORT_SOURCES = {"ssh": "SSH", "auditd": "Auditd", "systemd": "Supervision",
+                  "diagnostic-local": "Diagnostic", "falco": "Falco"}
 PERIODS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
 STATES = {"queued": "en file", "running": "en cours", "done": "terminée",
           "failed": "en échec", "skipped": "écartée par le plafond automatique"}
@@ -192,7 +198,35 @@ class Actions:
         lines.extend(f"{label.capitalize()} · {counts.get(state, 0)}" for state, label in STATES.items())
         lines.append(f"Publications en échec · {failures}")
         if last:
-            lines.append(f"Dernière analyse · {STATES[last['state']]} en {last['duration']:.1f} s")
+            lines.append(f"Dernière analyse (historique) · {STATES[last['state']]} en {last['duration']:.1f} s")
+        state = self.db.execute("""
+            SELECT component,state,last_gap,last_seen FROM source_health ORDER BY component
+        """).fetchall()
+        active = []
+        for component, status, last_gap, last_seen in state:
+            outcome = f"{component} · {HEALTH_STATES[status]}"
+            if last_seen and status != "disabled":
+                outcome += f" · dernière entrée <t:{int(last_seen)}:R>"
+            lines.append(outcome)
+            if last_gap:
+                lines.append(f"Dernière rupture · {component} · <t:{int(last_gap)}:R>")
+            if status in ("unavailable", "unhealthy", "stopped", "failed"):
+                active.append(component)
+        last_alert = self.db.execute("""
+            SELECT raw ->> '$.rule',collected_at FROM events WHERE hostinger_telemetry=0
+            ORDER BY collected_at DESC LIMIT 1
+        """).fetchone()
+        if last_alert:
+            lines.append(f"Dernière alerte · {plain(str(last_alert[0])[:100])} · <t:{int(last_alert[1])}:R>")
+        retries = self.db.execute("SELECT count(*) FROM outbox WHERE attempts > 0").fetchone()[0]
+        if retries or self.bot.channels_valid is False:
+            active.append("livraison Discord")
+        retrying_ia = self.db.execute("""
+            SELECT count(*) FROM investigations WHERE state='queued' AND attempts>0
+        """).fetchone()[0]
+        if retrying_ia:
+            active.append("investigations IA en reprise")
+        lines.append("Erreurs actives · " + (", ".join(active) if active else "aucune détectée"))
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
     @app_commands.choices(periode=[app_commands.Choice(name=value, value=value) for value in PERIODS])
@@ -211,6 +245,18 @@ class Actions:
         lines.extend(f"{priority} · {count}" for priority, count in rows)
         if len(lines) == 1:
             lines.append("Aucune alerte collectée sur la période.")
+        sources = self.db.execute("""
+            SELECT CASE WHEN cursor IS NOT NULL THEN 'falco'
+                        WHEN raw ->> '$.source' IN ('ssh','auditd','systemd') THEN raw ->> '$.source'
+                        ELSE 'diagnostic-local' END AS source,
+                   count(*) AS total
+            FROM events WHERE collected_at>=? AND hostinger_telemetry=0 GROUP BY source
+        """, (since,)).fetchall()
+        lines.extend(f"Source {REPORT_SOURCES[source]} · {total}" for source, total in sources)
+        investigated = self.db.execute("""
+            SELECT count(*) FROM investigations WHERE state='done' AND coalesce(completed_at,published_at,due)>=?
+        """, (since,)).fetchone()[0]
+        lines.append(f"Investigations réalisées · {investigated}")
         hostinger_count = self.db.execute(
             "SELECT count(*) FROM events WHERE collected_at >= ? AND hostinger_telemetry = 1", (since,)
         ).fetchone()[0]
