@@ -201,7 +201,7 @@ On 2 December 2026 at 18:00 UTC, the scoped Auditd read access was applied. The 
 
 The collector's effective credentials in its mount namespace could read the active file and four rotations. The same credentials could not write those files or the directory. The account outside the service remained unable to read the audit file. The worker received no supplementary group. The collector verified Discord after its restart and Falco and Auditd retained their process IDs.
 
-A controlled rotation using synthetic data and the applied ACL preserved read access for the collector and `adm` without write access. The temporary files were removed. The active Auditd inode remained unchanged during the production checks. Confirm the same access against the next natural rotation. The Auditd reader stayed disabled throughout this access check and had no checkpoint.
+A controlled rotation using synthetic data and the applied ACL preserved read access for the collector and `adm` without write access. The temporary files were removed. The active Auditd inode remained unchanged during those access checks. The first natural rotation is verified below. The Auditd reader stayed disabled throughout this access check and had no checkpoint.
 
 ### Detection rules for separate review
 
@@ -249,6 +249,8 @@ On 3 December 2026 at 16:29 UTC, the collector restarted with `audit_enabled = t
 | --- | ---: | ---: | ---: |
 | SSH and health | 0.54% | 34.6 MiB | 409 KiB |
 | SSH, health and Auditd | 0.87% | 34.8 MiB | 1,056 KiB |
+
+The first natural rotation after activation was observed at 16:50 UTC. The previous inode became `audit.log.1` and the collector advanced to the new inode without recording a gap. The collector could read both files and could not write either. Both files retained `adm` ownership. The stored resume bytes matched the new file exactly, and SQLite `quick_check` passed. Falco, Auditd, the collector and the Codex socket remained active. A natural Hostinger event at 16:34 UTC was also classified as known without a notification after Auditd activation.
 
 For an Auditd-only rollback, restore the saved `config.toml` and restart only the collector. Keep the current SQLite database and its evidence. The ACL withdrawal procedure is separate.
 
