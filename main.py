@@ -53,6 +53,47 @@ SENSITIVE = re.compile(
 )
 
 
+HOSTINGER_PATH = re.compile(r"/dev/shm/hstgr\.[A-Za-z0-9]{6}/f")
+HOSTINGER_CAPABILITIES = (
+    "CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL CAP_SETGID CAP_SETUID "
+    "CAP_SETPCAP CAP_LINUX_IMMUTABLE CAP_NET_BIND_SERVICE CAP_NET_BROADCAST CAP_NET_ADMIN CAP_NET_RAW "
+    "CAP_IPC_LOCK CAP_IPC_OWNER CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_CHROOT CAP_SYS_PTRACE CAP_SYS_PACCT "
+    "CAP_SYS_ADMIN CAP_SYS_BOOT CAP_SYS_NICE CAP_SYS_RESOURCE CAP_SYS_TIME CAP_SYS_TTY_CONFIG CAP_MKNOD "
+    "CAP_LEASE CAP_AUDIT_WRITE CAP_AUDIT_CONTROL CAP_SETFCAP CAP_MAC_OVERRIDE CAP_MAC_ADMIN CAP_SYSLOG "
+    "CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_AUDIT_READ CAP_PERFMON CAP_BPF CAP_CHECKPOINT_RESTORE"
+)
+HOSTINGER_CONTEXT = {
+    "evt.type": "execve",
+    "evt.res": "SUCCESS",
+    "evt.arg.flags": "EXE_WRITABLE",
+    "container.id": "host",
+    "user.uid": 0,
+    "user.name": "root",
+    "user.loginuid": -1,
+    "group.gid": 0,
+    "group.name": "root",
+    "proc.name": "f",
+    "proc.pname": "sh",
+    "proc.tty": 0,
+    "proc.cwd": "/",
+    "proc.pexepath": "/usr/bin/dash",
+    "proc.aexepath[2]": "/usr/bin/timeout",
+    "proc.aexepath[3]": "/usr/sbin/qemu-ga",
+    "proc.aexepath[4]": "/usr/lib/systemd/systemd",
+    "proc.apid[4]": 1,
+    "thread.cgroups": (
+        "cpuset=/system.slice/qemu-guest-agent.service cpu=/system.slice/qemu-guest-agent.service cpuacct=/ "
+        "blkio=/system.slice/qemu-guest-agent.service memory=/system.slice/qemu-guest-agent.service"
+    ),
+    "thread.cap_effective": HOSTINGER_CAPABILITIES,
+    "thread.cap_permitted": HOSTINGER_CAPABILITIES,
+}
+HOSTINGER_COMMAND_HASHES = {
+    "proc.cmdline": "c05e629321e934d6c085fb8ee54e5f78db5242971a44a6ed6cbff1cd76e3574c",
+    "proc.pcmdline": "d356ff89255ce18af4241d592d909da5cd181021b8ecc4716b1f294407ca5d91",
+}
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -71,6 +112,10 @@ def load_config(path):
         for key in ("notice_window_seconds", "retention_days"):
             if type(settings[key]) is not int or not 0 < settings[key] <= 86_400:
                 raise ValueError
+        filter_hostinger = settings.get("filter_hostinger_telemetry", False)
+        if type(filter_hostinger) is not bool:
+            LOG.error("Option de filtrage Hostinger invalide, alertes Hostinger maintenues.")
+        settings["filter_hostinger_telemetry"] = filter_hostinger is True
         try:
             settings["investigations"] = dfir.options(data.get("investigations", {}))
         except ValueError:
@@ -110,6 +155,35 @@ def parse_alert(raw):
     except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         return None
     return event
+
+
+def is_hostinger_telemetry(event):
+    if (event["rule"], event.get("source"), event["priority"]) != (
+        "Execution from /dev/shm", "syscall", "Warning",
+    ):
+        return False
+
+    fields = event["output_fields"]
+    path = fields.get("proc.exepath")
+    if not isinstance(path, str) or not HOSTINGER_PATH.fullmatch(path):
+        return False
+
+    for key, expected in HOSTINGER_CONTEXT.items():
+        value = fields.get(key)
+        if type(value) is not type(expected) or value != expected:
+            return False
+
+    pids = [fields.get(key) for key in ("proc.pid", "proc.ppid", "proc.apid[2]", "proc.apid[3]")]
+    if any(type(pid) is not int or pid <= 1 for pid in pids) or len(set(pids)) != len(pids):
+        return False
+
+    for key, expected in HOSTINGER_COMMAND_HASHES.items():
+        command = fields.get(key)
+        if not isinstance(command, str) or not command.isascii():
+            return False
+        if hashlib.sha256(command.encode("ascii")).hexdigest() != expected:
+            return False
+    return True
 
 
 def is_path(value):
@@ -195,7 +269,8 @@ class Store:
                 raw TEXT NOT NULL,
                 journal_host TEXT,
                 collected_at REAL NOT NULL,
-                notification_id TEXT
+                notification_id TEXT,
+                hostinger_telemetry INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS outbox (
                 id TEXT PRIMARY KEY REFERENCES events(id),
@@ -210,6 +285,11 @@ class Store:
             CREATE INDEX IF NOT EXISTS notice_groups ON outbox(notice_key, due);
             CREATE INDEX IF NOT EXISTS event_age ON events(collected_at);
         """)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(events)")}
+            if "hostinger_telemetry" not in columns:
+                self.db.execute("ALTER TABLE events ADD COLUMN hostinger_telemetry INTEGER NOT NULL DEFAULT 0")
         self.db.executescript(investigations.SCHEMA)
 
     def close(self):
@@ -220,23 +300,25 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO checkpoint VALUES (1, NULL, ?)", (time.time_ns() // 1_000,))
         return self.db.execute("SELECT cursor, since_us FROM checkpoint WHERE singleton = 1").fetchone()
 
-    def collect(self, cursor, raw, journal_host, notice_window):
+    def collect(self, cursor, raw, journal_host, notice_window, *, filter_hostinger_telemetry=False):
         event = parse_alert(raw)
         now = time.time()
         with self.db:
             if event:
-                self.store_event(cursor, raw, journal_host, event, now, notice_window)
+                hostinger = filter_hostinger_telemetry and cursor is not None and is_hostinger_telemetry(event)
+                self.store_event(cursor, raw, journal_host, event, now, notice_window, hostinger)
             if cursor is not None:
                 self.db.execute("UPDATE checkpoint SET cursor = ? WHERE singleton = 1", (cursor,))
 
-    def store_event(self, cursor, raw, journal_host, event, now, notice_window):
+    def store_event(self, cursor, raw, journal_host, event, now, notice_window, hostinger):
         event_id = hashlib.sha256(cursor.encode("ascii")).hexdigest() if cursor is not None else uuid.uuid4().hex
         inserted = self.db.execute(
-            """INSERT INTO events(id, cursor, raw, journal_host, collected_at) VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(id) DO NOTHING""", (event_id, cursor, raw, journal_host, now),
+            """INSERT INTO events(id, cursor, raw, journal_host, collected_at, hostinger_telemetry)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
+            (event_id, cursor, raw, journal_host, now, hostinger),
         )
         route, _ = POLICY[event["priority"]]
-        if not inserted.rowcount or route is None:
+        if not inserted.rowcount or hostinger or route is None:
             return
         notice_key = None
         due = now
@@ -330,7 +412,10 @@ async def collect_journal(store, settings, test_requested):
                 if not available:
                     break
                 cursor = journal.cursor()
-                store.collect(cursor, journal.field(b"MESSAGE"), journal.field(b"_HOSTNAME"), notice_window)
+                store.collect(
+                    cursor, journal.field(b"MESSAGE"), journal.field(b"_HOSTNAME"), notice_window,
+                    filter_hostinger_telemetry=settings["filter_hostinger_telemetry"],
+                )
                 available = journal.next()
             await asyncio.sleep(0 if available else 0.5)
             if journal.invalidated():

@@ -205,12 +205,16 @@ class Actions:
         since = time.time() - PERIODS[periode.value]
         rows = self.db.execute("""
             SELECT e.raw ->> '$.priority' AS priority, count(*)
-            FROM events e WHERE e.collected_at >= ? GROUP BY priority
+            FROM events e WHERE e.collected_at >= ? AND e.hostinger_telemetry = 0 GROUP BY priority
         """, (since,))
         lines = [f"Bilan des {periode.value} · alertes collectées"]
         lines.extend(f"{priority} · {count}" for priority, count in rows)
         if len(lines) == 1:
             lines.append("Aucune alerte collectée sur la période.")
+        hostinger_count = self.db.execute(
+            "SELECT count(*) FROM events WHERE collected_at >= ? AND hostinger_telemetry = 1", (since,)
+        ).fetchone()[0]
+        lines.append(f"Télémétrie Hostinger filtrée · {hostinger_count}")
         ack = self.db.execute(
             "SELECT count(*) FROM notification_messages WHERE acknowledged_at >= ?", (since,)
         ).fetchone()[0]

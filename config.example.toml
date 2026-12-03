@@ -11,6 +11,8 @@ assistant_channel_id = 0
 [service]
 notice_window_seconds = 30
 retention_days = 30
+# Enable only after verifying the exact Hostinger execution profile on this host.
+filter_hostinger_telemetry = false
 
 [investigations]
 # Enable only after the isolated worker has passed preflight and signed in.
