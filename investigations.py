@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS investigations (
     failure TEXT,
     publication_attempts INTEGER NOT NULL DEFAULT 0,
     published_at REAL,
-    publication_failed INTEGER NOT NULL DEFAULT 0
+    publication_failed INTEGER NOT NULL DEFAULT 0,
+    completed_at REAL
 );
 CREATE INDEX IF NOT EXISTS investigation_due ON investigations(state, due);
 CREATE INDEX IF NOT EXISTS investigation_auto ON investigations(auto_at);
@@ -113,13 +114,15 @@ async def analyze(db, collect, settings, runner=request):
             state = "retry" if job["attempts"] < settings["analysis_attempts"] else "failed"
             LOG.warning("Investigation %s, tentative %d, %s.", job["id"], job["attempts"], failure)
         duration = time.monotonic() - start
+        finished_at = time.time()
         with db:
             db.execute("""
-                UPDATE investigations SET state = ?, due = ?, result = ?, evidence = ?, failure = ?, duration = ?
+                UPDATE investigations SET state = ?, due = ?, result = ?, evidence = ?, failure = ?, duration = ?,
+                    completed_at = ?
                 WHERE id = ?
-            """, ("queued" if state == "retry" else state, time.time() + (10 if state == "retry" else 0),
+            """, ("queued" if state == "retry" else state, finished_at + (10 if state == "retry" else 0),
                   encode(result).decode() if result else None, encode(evidence).decode() if evidence else None,
-                  failure, duration, job["id"]))
+                  failure, duration, finished_at if state != "retry" else None, job["id"]))
         if state == "done":
             LOG.info("Investigation %s validée en %.2f s.", job["id"], duration)
         await asyncio.sleep(0)
@@ -139,7 +142,9 @@ async def publish(db, bot, render, settings):
     while True:
         channels = bot.verified_channels(required=(2,))
         job = db.execute("""
-            SELECT i.*, n.channel_id, n.message_id, e.cursor IS NULL AS synthetic FROM investigations i
+            SELECT i.*, n.channel_id, n.message_id,
+                   e.cursor IS NULL AND coalesce(e.raw ->> '$.source','') NOT IN ('ssh','auditd','systemd') AS synthetic
+            FROM investigations i
             JOIN events e ON e.id = i.alert_id
             LEFT JOIN notification_messages n ON n.alert_id = e.notification_id
             WHERE i.state IN ('done', 'failed') AND i.published_at IS NULL

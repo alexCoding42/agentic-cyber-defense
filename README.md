@@ -1,12 +1,12 @@
 # Agentic Cyber Defense
 
-Agentic Cyber Defense monitors a Linux server for suspicious activity, routes Falco alerts to a private Discord server, and uses an isolated Codex worker for passive incident analysis. This release covers Missions 01–06.
+Agentic Cyber Defense monitors a Linux server for suspicious activity, routes security alerts to a private Discord server, and uses an isolated Codex worker for passive incident analysis.
 
 ## Architecture
 
 1. **Falco and journald.** Falco's modern eBPF service emits JSON. The included rules detect changes to standard OpenSSH authorized-key paths and to Falco configuration and systemd units.
-2. **Collector and Discord bot.** The Python service reads Falco's journal by cursor, persists events and notification queues in SQLite, suppresses duplicates, groups recurring notices, and retries delivery. Emergency, Alert and Critical go to the critical-alerts channel. Error, Warning and Notice go to the security-alerts channel.
-3. **Investigation.** For a stored alert, the collector correlates bounded local context from Falco, audit events visible in journald, SSH, sudo and matching process metadata when available. It sends a minimized and pseudonymized JSON request to a private Unix socket. Successful validated analyses are posted to the investigations channel.
+2. **Collector and Discord bot.** The Python service follows Falco and optional SSH and systemd journal sources using independent cursors. The optional Auditd reader follows the local audit trail and groups records by native event ID across rotations. SQLite retains original evidence and notification state. The collector groups recurring notices, deduplicates corroborated alerts, and retries delivery. Emergency, Alert and Critical go to the critical-alerts channel. Error, Warning and Notice go to the security-alerts channel.
+3. **Investigation.** For a stored alert, the collector correlates bounded local context from the stored detection and available journal and process evidence. It retains linked Auditd records locally and exposes only the evidence reference and a record count to the worker. It sends a minimized and pseudonymized JSON request to a private Unix socket. Successful validated analyses are posted to the investigations channel.
 4. **Codex worker.** A socket-activated systemd service runs with a separate dynamic identity and an isolated ChatGPT session. Codex receives the prepared JSON and produces a structured, evidence-referenced assessment in French. Its suggestions are for a human operator to review and execute.
 
 ## Prerequisites and setup
@@ -21,9 +21,9 @@ Interactions are restricted to the configured member and guild. Slash commands a
 
 | Control | Behavior |
 | --- | --- |
-| `/status` | Shows queued notifications, investigation status and publication failures. |
+| `/status` | Shows the health of monitored units and sources, journal continuity, the latest alert, queues and active errors. |
 | `/investigate alerte:<alert-id>` | Queues an investigation of a stored alert when analysis is enabled. |
-| `/report periode:<1h\|6h\|24h\|7d>` | Summarizes collected alerts and acknowledged notifications over the selected period. |
+| `/report periode:<1h\|6h\|24h\|7d>` | Summarizes alerts by priority and source, known activity, successful investigations and acknowledgements over the selected period. |
 | **Investigate** | Queues an investigation from the original alert. |
 | **Acknowledge** | Records acknowledgement of the alert notification. |
 
@@ -47,4 +47,4 @@ Install the `systemd-journal-remote` package on the test host for the native jou
 
 ## Limitations
 
-This is a single-host, single-guild service with one authorized Discord operator and a single concurrent Codex worker. Investigation quality depends on the available journal, retention and correlation evidence. Codex or Discord outages may delay results. Codex requires a valid ChatGPT session and its sandbox preflight. French is the current language for bot messages and analyses. The service provides alerts and passive analysis without automated remediation.
+This is a single-host, single-guild service with one authorized Discord operator and a single concurrent Codex worker. Investigation quality depends on the available journal, retention and correlation evidence. Codex or Discord outages may delay results. Codex requires a valid ChatGPT session and its sandbox preflight. See the [coverage, validation and limitations](docs/operations.md#mission-07--coverage-extensions) for the monitored paths, Auditd access and source behavior. French is the current language for bot messages and analyses. The service provides alerts and passive analysis without automated remediation.
