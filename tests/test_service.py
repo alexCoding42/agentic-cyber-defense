@@ -78,17 +78,30 @@ class StoreTests(unittest.TestCase):
 
     def test_hostinger_requires_the_exact_enabled_profile(self):
         commands = {"proc.cmdline": "fixture binary", "proc.pcmdline": "fixture parent"}
-        hashes = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in commands.items()}
+        updated_commands = {key: f"{value} --top-memory 3" for key, value in commands.items()}
+        hash_pairs = tuple(
+            tuple(hashlib.sha256(variant[key].encode("ascii")).hexdigest() for key in ("proc.cmdline", "proc.pcmdline"))
+            for variant in (commands, updated_commands)
+        )
         fields = {
             **HOSTINGER_CONTEXT, **commands, "proc.exepath": "/dev/shm/hstgr.aB123z/f",
             "proc.pid": 80, "proc.ppid": 79, "proc.apid[2]": 78, "proc.apid[3]": 77,
         }
         raw = alert(rule="Execution from /dev/shm", **fields)
-        with patch("main.HOSTINGER_COMMAND_HASHES", hashes):
+        updated_fields = fields | updated_commands
+        updated_raw = alert(rule="Execution from /dev/shm", **updated_fields)
+        with patch("main.HOSTINGER_COMMAND_HASH_PAIRS", hash_pairs):
             self.store.collect("disabled", raw, None, 30)
             self.store.collect("exact", raw, None, 30, filter_hostinger_telemetry=True)
             self.store.collect("exact", raw, None, 30)
             self.store.collect(None, raw, None, 30, filter_hostinger_telemetry=True)
+            self.store.collect("updated", updated_raw, None, 30, filter_hostinger_telemetry=True)
+            for key, command in commands.items():
+                mixed = updated_fields | {key: command}
+                self.store.collect(
+                    f"mixed-{key}", alert(rule="Execution from /dev/shm", **mixed), None, 30,
+                    filter_hostinger_telemetry=True,
+                )
             for index, key in enumerate(fields):
                 incomplete = fields.copy()
                 del incomplete[key]
@@ -103,10 +116,13 @@ class StoreTests(unittest.TestCase):
                 filter_hostinger_telemetry=True,
             )
         db = self.store.db
-        filtered = db.execute("SELECT cursor, raw FROM events WHERE hostinger_telemetry = 1").fetchall()
-        self.assertEqual([tuple(row) for row in filtered], [("exact", raw)])
+        filtered = db.execute("SELECT cursor, raw FROM events WHERE hostinger_telemetry = 1 ORDER BY rowid")
+        self.assertEqual([tuple(row) for row in filtered], [("exact", raw), ("updated", updated_raw)])
         self.assertEqual(self.store.checkpoint()["cursor"], "new-priority")
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], len(fields) * 2 + 3)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], len(fields) * 2 + 5)
+        for key in commands:
+            route = db.execute("SELECT route FROM events JOIN outbox USING (id) WHERE cursor = ?", (f"mixed-{key}",))
+            self.assertEqual(route.fetchone()[0], "security")
         self.assertEqual(db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0], 0)
 
     def test_hostinger_schema_preserves_old_alerts_and_notifications(self):

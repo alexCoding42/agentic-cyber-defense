@@ -90,10 +90,17 @@ HOSTINGER_CONTEXT = {
     "thread.cap_effective": HOSTINGER_CAPABILITIES,
     "thread.cap_permitted": HOSTINGER_CAPABILITIES,
 }
-HOSTINGER_COMMAND_HASHES = {
-    "proc.cmdline": "c05e629321e934d6c085fb8ee54e5f78db5242971a44a6ed6cbff1cd76e3574c",
-    "proc.pcmdline": "d356ff89255ce18af4241d592d909da5cd181021b8ecc4716b1f294407ca5d91",
-}
+# Each entry pairs the hashes of the executable and parent command lines from one observed variant.
+HOSTINGER_COMMAND_HASH_PAIRS = (
+    (
+        "c05e629321e934d6c085fb8ee54e5f78db5242971a44a6ed6cbff1cd76e3574c",
+        "d356ff89255ce18af4241d592d909da5cd181021b8ecc4716b1f294407ca5d91",
+    ),
+    (
+        "af7f89e5595c374962872829d37459dd314717e170bce90b54ced109f7618f40",
+        "cecc8f702f72ea0e92ebdf6461c060587685a36a07100e3ce772c798f8d10e01",
+    ),
+)
 
 
 class StartupError(RuntimeError):
@@ -180,13 +187,12 @@ def is_hostinger_telemetry(event):
     if any(type(pid) is not int or pid <= 1 for pid in pids) or len(set(pids)) != len(pids):
         return False
 
-    for key, expected in HOSTINGER_COMMAND_HASHES.items():
-        command = fields.get(key)
-        if not isinstance(command, str) or not command.isascii():
-            return False
-        if hashlib.sha256(command.encode("ascii")).hexdigest() != expected:
-            return False
-    return True
+    commands = (fields.get("proc.cmdline"), fields.get("proc.pcmdline"))
+    if any(not isinstance(command, str) or not command.isascii() for command in commands):
+        return False
+
+    hashes = tuple(hashlib.sha256(command.encode("ascii")).hexdigest() for command in commands)
+    return hashes in HOSTINGER_COMMAND_HASH_PAIRS
 
 
 def is_path(value):
