@@ -71,7 +71,7 @@ flowchart TB
     D <--> O["Operator review<br/>and manual response"]
 ```
 
-Each journal reader tracks its own cursor. The Auditd reader groups records by native event ID across numbered rotations. It links evidence to a recent alert from either local Falco rule only if exactly one event matches the operation, path, PID and effective UID within one second. Ambiguous matches produce separate alerts.
+Each journal reader tracks its own cursor. During catch-up, the collector commits [bounded batches](docs/operations.md#mission-09-journal-batches-and-storage) before yielding to Discord tasks. The [store](persistence.py) opens SQLite and applies [migrations](migrations.py) independently of Discord startup. The [notification policy](notification_policy.py) defines how stored classifications affect delivery and reports. The Auditd reader groups records by native event ID across numbered rotations. It links evidence to a recent alert from either local Falco rule only if exactly one event matches the operation, path, PID and effective UID within one second. Ambiguous matches produce separate alerts.
 
 ## Investigation workflow
 
@@ -169,7 +169,7 @@ Only the configured member of the private server can interact. Use guild-scoped 
 
 The [test workflow](.github/workflows/tests.yml) runs on pull requests and pushes to main. It requires the native journal fixture and fails on skipped tests. [Mission 08 tests](tests/test_mission08.py) exercise sustained ingestion, burst summaries, recovery and queue metrics.
 
-Run the Python unittest suite from the repository root.
+The [Mission 09 tests](tests/test_mission09.py) cover interrupted batches, schema upgrades and mixed alert histories. Run the Python unittest suite from the repository root.
 
 ```sh
 python3.12 -m venv .venv

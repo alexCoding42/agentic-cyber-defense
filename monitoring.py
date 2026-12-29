@@ -9,29 +9,10 @@ import time
 from contextlib import closing, suppress
 from datetime import datetime, timezone
 
-from journal import Journal
+from journal import Journal, consume_batch
+from notification_policy import ED25519_FINGERPRINT, known_ssh_login
+from persistence import observed
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS source_cursors (
-    source TEXT PRIMARY KEY, cursor TEXT, since_us INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS source_health (
-    component TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL,
-    changed_at REAL NOT NULL, checked_at REAL NOT NULL, last_seen REAL, last_gap REAL, incident_rank INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ssh_attempts (
-    cursor TEXT PRIMARY KEY, address TEXT NOT NULL, at REAL NOT NULL, raw TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ssh_attempt_window ON ssh_attempts(address, at);
-CREATE TABLE IF NOT EXISTS ssh_bursts (
-    address TEXT PRIMARY KEY, notified_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS event_evidence (
-    alert_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-    source TEXT NOT NULL, native_id TEXT NOT NULL, raw BLOB NOT NULL,
-    PRIMARY KEY (alert_id, source, native_id)
-);
-"""
 UNITS = {
     "falco-modern-bpf.service": "Falco",
     "auditd.service": "Auditd",
@@ -49,11 +30,6 @@ SSH_EXECUTABLES = {"/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/lib/
 SSH_RESULT = re.compile(
     r"^(Accepted|Failed) ([a-z0-9][a-z0-9@._-]{0,31}) for (?:invalid user )?"
     r"([^\s]{1,128}) from ([^\s]{1,64}) port ([0-9]{1,5})(?:\s|$)", re.ASCII,
-)
-ED25519_FINGERPRINT = r"SHA256:[A-Za-z0-9+/]{43}"
-SSH_KEY_LOGIN = re.compile(
-    rf"Accepted publickey for \S+ from \S+ port [0-9]{{1,5}} ssh2: ED25519 (?P<fingerprint>{ED25519_FINGERPRINT})",
-    re.ASCII,
 )
 RULES = frozenset({
     "Connexion SSH réussie", "Échecs SSH répétés", "Comptes locaux modifiés",
@@ -139,19 +115,6 @@ def ssh_fields(message, exe, unit):
     return result, {"ssh.user": user, "ssh.address": address, "ssh.method": method, "proc.exepath": exe}
 
 
-def known_ssh_login(db, raw, fields, at, settings):
-    profiles = settings["ssh_local_only"]
-    match = SSH_KEY_LOGIN.fullmatch(raw) if profiles else None
-    address = fields["ssh.address"]
-    if not match or (fields["ssh.user"], address, match["fingerprint"]) not in profiles:
-        return False
-    # Even one recent failure from this address warrants a visible success.
-    return db.execute(
-        "SELECT 1 FROM ssh_attempts WHERE address=? AND at BETWEEN ? AND ? LIMIT 1",
-        (address, at - settings["ssh_window_seconds"], at),
-    ).fetchone() is None
-
-
 def collect_ssh(store, journal, cursor, at, settings):
     raw = journal.field(b"MESSAGE")
     parsed = ssh_fields(raw, journal.field(b"_EXE"), journal.field(b"_SYSTEMD_UNIT"))
@@ -187,12 +150,6 @@ def collect_ssh(store, journal, cursor, at, settings):
         notice = event("ssh", "Échecs SSH répétés", settings["ssh_priority"], at, fields)
         store.derived(cursor, notice, attempts)
         db.execute("INSERT OR REPLACE INTO ssh_bursts VALUES (?, ?)", (address, at))
-
-
-def observed(db, source, timestamp):
-    # Sample once per observation. Silence after a caught-up read is not lag.
-    db.execute("UPDATE source_health SET last_seen=?,last_lag=? WHERE component=?",
-               (timestamp, max(0, time.time() - timestamp), source))
 
 
 def transition(store, component, state, detail, settings, *, native_id=None, proof=None, at=None):
@@ -246,6 +203,9 @@ def collect_unit(store, journal, cursor, at, settings):
 
 
 async def follow_journal(store, source, match, consume, settings):
+    def process(entry, cursor, at):
+        consume(store, entry, cursor, at, settings)
+
     while True:
         try:
             with closing(Journal(match=match)) as journal:
@@ -259,17 +219,12 @@ async def follow_journal(store, source, match, consume, settings):
                     if lost:
                         gap(store, source, cursor, settings)
                 while True:
-                    for _ in range(64):
-                        if not available:
-                            break
-                        cursor = journal.cursor()
-                        at = journal.realtime() / 1e6
+                    if available:
                         with store.db:
-                            consume(store, journal, cursor, at, settings)
+                            cursor, timestamp_us, available = consume_batch(journal, process)
                             store.db.execute("UPDATE source_cursors SET cursor=?,since_us=? WHERE source=?",
-                                             (cursor, journal.realtime(), source))
-                            observed(store.db, source, at)
-                        available = journal.next()
+                                             (cursor, timestamp_us, source))
+                            observed(store.db, source, timestamp_us / 1e6)
                     await asyncio.sleep(0 if available else 0.5)
                     if journal.invalidated():
                         saved = store.db.execute("SELECT cursor,since_us FROM source_cursors WHERE source=?", (source,)).fetchone()

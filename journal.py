@@ -2,6 +2,7 @@
 
 import errno
 import os
+import time
 from ctypes import CDLL, POINTER, byref, c_char_p, c_int, c_size_t, c_uint64, c_void_p, string_at
 
 SYSTEMD = CDLL("libsystemd.so.0")
@@ -33,6 +34,26 @@ for name, arguments in {
 LOCAL_SYSTEM = 1 | 4  # SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_SYSTEM
 INVALIDATE = 2  # A journal file was added, removed, or rotated.
 FALCO_UNIT = b"_SYSTEMD_UNIT=falco-modern-bpf.service"
+
+MAX_BATCH_ENTRIES = 32
+BATCH_SECONDS = 0.005
+
+
+def consume_batch(journal, consume):
+    """Consume from the selected entry, returning the last cursor/time and next availability.
+
+    The caller owns the transaction and commits its checkpoint before yielding.
+    The time budget is checked between entries, never in the middle of one.
+    """
+    deadline = time.monotonic() + BATCH_SECONDS
+    for _ in range(MAX_BATCH_ENTRIES):
+        cursor = journal.cursor()
+        timestamp_us = journal.realtime()
+        consume(journal, cursor, timestamp_us / 1e6)
+        available = journal.next()
+        if not available or time.monotonic() >= deadline:
+            break
+    return cursor, timestamp_us, available
 
 
 def checked(result):

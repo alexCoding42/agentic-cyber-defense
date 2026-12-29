@@ -1,22 +1,18 @@
 """Collect Falco events and deliver the SQLite notification queue to Discord."""
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
 import re
 import signal
-import sqlite3
 import time
 import tomllib
 import unicodedata
-import uuid
 from contextlib import closing
 from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import discord
 
@@ -26,80 +22,23 @@ import evidence
 import investigations
 import monitoring
 from discord_actions import Actions, render
-from journal import Journal
+from journal import Journal, consume_batch
+from notification_policy import PARIS, POLICY, details
+from persistence import Store
 
 LOG = logging.getLogger("agentic-cyber-defense")
-PARIS = ZoneInfo("Europe/Paris")
 CONFIG_PATH = Path("/etc/agentic-cyber-defense/config.toml")
 STATE_PATH = Path("/var/lib/agentic-cyber-defense/events.sqlite3")
 CHANNEL_KEYS = (
     "critical_alerts_channel_id", "security_alerts_channel_id",
     "investigations_channel_id", "assistant_channel_id",
 )
-POLICY = {
-    "Emergency": ("critical", 0xC0392B),
-    "Alert": ("critical", 0xC0392B),
-    "Critical": ("critical", 0xC0392B),
-    "Error": ("security", 0xE67E22),
-    "Warning": ("security", 0xE67E22),
-    "Notice": ("security", 0x2874A6),
-    "Informational": (None, None),
-    "Debug": (None, None),
-}
 SENSITIVE = re.compile(
     r"(?i)(?:bearer\s|-----BEGIN|://|[?&#]|(?:^|[^a-z0-9])"
     r"(?:pass(?:word|wd)?|pwd|token|secret|credential|(?:api|access|private)[._ -]?key|"
     r"id_(?:rsa|dsa|ecdsa|ed25519)|\.ssh|\.aws|\.gnupg|\.env|\.netrc|\.npmrc|"
     r"shadow|htpasswd|pem|p12|pfx)(?:$|[^a-z0-9])|"
     r"(?:mfa\.)?[\w-]{20,}\.[\w-]{6,}\.[\w-]{20,}|[A-Za-z0-9_+=-]{32,})"
-)
-
-
-HOSTINGER_PATH = re.compile(r"/dev/shm/hstgr\.[A-Za-z0-9]{6}/f")
-HOSTINGER_CAPABILITIES = (
-    "CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL CAP_SETGID CAP_SETUID "
-    "CAP_SETPCAP CAP_LINUX_IMMUTABLE CAP_NET_BIND_SERVICE CAP_NET_BROADCAST CAP_NET_ADMIN CAP_NET_RAW "
-    "CAP_IPC_LOCK CAP_IPC_OWNER CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_CHROOT CAP_SYS_PTRACE CAP_SYS_PACCT "
-    "CAP_SYS_ADMIN CAP_SYS_BOOT CAP_SYS_NICE CAP_SYS_RESOURCE CAP_SYS_TIME CAP_SYS_TTY_CONFIG CAP_MKNOD "
-    "CAP_LEASE CAP_AUDIT_WRITE CAP_AUDIT_CONTROL CAP_SETFCAP CAP_MAC_OVERRIDE CAP_MAC_ADMIN CAP_SYSLOG "
-    "CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_AUDIT_READ CAP_PERFMON CAP_BPF CAP_CHECKPOINT_RESTORE"
-)
-HOSTINGER_CONTEXT = {
-    "evt.type": "execve",
-    "evt.res": "SUCCESS",
-    "evt.arg.flags": "EXE_WRITABLE",
-    "container.id": "host",
-    "user.uid": 0,
-    "user.name": "root",
-    "user.loginuid": -1,
-    "group.gid": 0,
-    "group.name": "root",
-    "proc.name": "f",
-    "proc.pname": "sh",
-    "proc.tty": 0,
-    "proc.cwd": "/",
-    "proc.pexepath": "/usr/bin/dash",
-    "proc.aexepath[2]": "/usr/bin/timeout",
-    "proc.aexepath[3]": "/usr/sbin/qemu-ga",
-    "proc.aexepath[4]": "/usr/lib/systemd/systemd",
-    "proc.apid[4]": 1,
-    "thread.cgroups": (
-        "cpuset=/system.slice/qemu-guest-agent.service cpu=/system.slice/qemu-guest-agent.service cpuacct=/ "
-        "blkio=/system.slice/qemu-guest-agent.service memory=/system.slice/qemu-guest-agent.service"
-    ),
-    "thread.cap_effective": HOSTINGER_CAPABILITIES,
-    "thread.cap_permitted": HOSTINGER_CAPABILITIES,
-}
-# Each entry pairs the hashes of the executable and parent command lines from one observed variant.
-HOSTINGER_COMMAND_HASH_PAIRS = (
-    (
-        "c05e629321e934d6c085fb8ee54e5f78db5242971a44a6ed6cbff1cd76e3574c",
-        "d356ff89255ce18af4241d592d909da5cd181021b8ecc4716b1f294407ca5d91",
-    ),
-    (
-        "af7f89e5595c374962872829d37459dd314717e170bce90b54ced109f7618f40",
-        "cecc8f702f72ea0e92ebdf6461c060587685a36a07100e3ce772c798f8d10e01",
-    ),
 )
 
 
@@ -145,87 +84,6 @@ def load_token():
     if not token:
         raise StartupError("Credential systemd Discord vide.")
     return token
-
-
-def parse_alert(raw):
-    if not raw:
-        return None
-    try:
-        event = json.loads(raw)
-        if not isinstance(event, dict) or not isinstance(event.get("output_fields"), dict):
-            return None
-        if not isinstance(event.get("rule"), str) or not event["rule"].strip():
-            return None
-        if event.get("priority") not in POLICY:
-            return None
-        timestamp = datetime.fromisoformat(event["time"])
-        if timestamp.utcoffset() is None:
-            return None
-        timestamp.astimezone(PARIS)
-    except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
-        return None
-    return event
-
-
-def is_hostinger_telemetry(event):
-    if (event["rule"], event.get("source"), event["priority"]) != (
-        "Execution from /dev/shm", "syscall", "Warning",
-    ):
-        return False
-
-    fields = event["output_fields"]
-    path = fields.get("proc.exepath")
-    if not isinstance(path, str) or not HOSTINGER_PATH.fullmatch(path):
-        return False
-
-    for key, expected in HOSTINGER_CONTEXT.items():
-        value = fields.get(key)
-        if type(value) is not type(expected) or value != expected:
-            return False
-
-    pids = [fields.get(key) for key in ("proc.pid", "proc.ppid", "proc.apid[2]", "proc.apid[3]")]
-    if any(type(pid) is not int or pid <= 1 for pid in pids) or len(set(pids)) != len(pids):
-        return False
-
-    commands = (fields.get("proc.cmdline"), fields.get("proc.pcmdline"))
-    if any(not isinstance(command, str) or not command.isascii() for command in commands):
-        return False
-
-    hashes = tuple(hashlib.sha256(command.encode("ascii")).hexdigest() for command in commands)
-    return hashes in HOSTINGER_COMMAND_HASH_PAIRS
-
-
-def is_path(value):
-    return isinstance(value, str) and value.startswith("/")
-
-
-def details(event, journal_host):
-    fields = event["output_fields"]
-    file_keys = ("fd.name", "fs.path.name", "fs.path.target", "fs.path.source")
-    file_path = next((fields[key] for key in file_keys if is_path(fields.get(key))), None)
-    candidates = {
-        "Règle": event["rule"],
-        "Hôte": event.get("hostname") or journal_host,
-        "Utilisateur effectif": fields.get("user.name"),
-        "UID": fields.get("user.uid"),
-        "Login UID": fields.get("user.loginuid"),
-        "Processus": fields.get("proc.name"),
-        "Exécutable": fields.get("proc.exepath") if is_path(fields.get("proc.exepath")) else None,
-        "Fichier": file_path,
-        "Conteneur": fields.get("container.name"),
-        "ID du conteneur": fields.get("container.id"),
-        "Source": event.get("source"),
-        "Utilisateur SSH": fields.get("ssh.user"),
-        "Adresse SSH": fields.get("ssh.address"),
-        "Méthode SSH": fields.get("ssh.method"),
-        "Sujet Auditd": fields.get("audit.subject"),
-        "Opération Auditd": fields.get("audit.action"),
-        "Cible Auditd": fields.get("audit.target"),
-        "Table Netfilter": fields.get("audit.table"),
-        "Composant": fields.get("monitor.component"),
-        "État": fields.get("monitor.state"),
-    }
-    return {label: value for label, value in candidates.items() if isinstance(value, str) or type(value) is int}
 
 
 def display_value(label, value, token):
@@ -289,268 +147,6 @@ def make_embed(item, token):
     return embed
 
 
-class Store:
-    def __init__(self, path):
-        self.db = sqlite3.connect(path)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS checkpoint (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                cursor TEXT,
-                since_us INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id TEXT PRIMARY KEY,
-                cursor TEXT UNIQUE,
-                raw TEXT NOT NULL,
-                journal_host TEXT,
-                collected_at REAL NOT NULL,
-                notification_id TEXT,
-                hostinger_telemetry INTEGER NOT NULL DEFAULT 0,
-                known_ssh INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS outbox (
-                id TEXT PRIMARY KEY REFERENCES events(id),
-                route TEXT NOT NULL,
-                notice_key TEXT,
-                due REAL NOT NULL,
-                next_attempt REAL NOT NULL,
-                event_count INTEGER NOT NULL DEFAULT 1,
-                attempts INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS last_delivery (
-                route TEXT PRIMARY KEY, delay REAL NOT NULL, delivered_at REAL NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS delivery ON outbox(route, next_attempt);
-            CREATE INDEX IF NOT EXISTS notice_groups ON outbox(notice_key, due);
-            CREATE INDEX IF NOT EXISTS event_age ON events(collected_at);
-        """)
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(events)")}
-            if "hostinger_telemetry" not in columns:
-                self.db.execute("ALTER TABLE events ADD COLUMN hostinger_telemetry INTEGER NOT NULL DEFAULT 0")
-            if "known_ssh" not in columns:
-                self.db.execute("ALTER TABLE events ADD COLUMN known_ssh INTEGER NOT NULL DEFAULT 0")
-        self.db.executescript(investigations.SCHEMA + monitoring.SCHEMA + audit_source.SCHEMA)
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            if not self.db.execute("SELECT 1 FROM pragma_table_info('source_health') WHERE name='last_lag'").fetchone():
-                self.db.execute("ALTER TABLE source_health ADD COLUMN last_lag REAL")
-            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(investigations)")}
-            if "completed_at" not in columns:
-                self.db.execute("ALTER TABLE investigations ADD COLUMN completed_at REAL")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS evidence_origins (
-            source TEXT NOT NULL, native_id TEXT NOT NULL,
-            alert_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-            PRIMARY KEY(source,native_id)
-        )""")
-
-    def close(self):
-        self.db.close()
-
-    def checkpoint(self):
-        with self.db:
-            self.db.execute("INSERT OR IGNORE INTO checkpoint VALUES (1, NULL, ?)", (time.time_ns() // 1_000,))
-        return self.db.execute("SELECT cursor, since_us FROM checkpoint WHERE singleton = 1").fetchone()
-
-    def collect(self, cursor, raw, journal_host, notice_window, *, filter_hostinger_telemetry=False, journal_time=None):
-        event = parse_alert(raw)
-        now = time.time()
-        with self.db:
-            if event:
-                hostinger = filter_hostinger_telemetry and cursor is not None and is_hostinger_telemetry(event)
-                self.store_event(cursor, raw, journal_host, event, now, notice_window, hostinger)
-            if cursor is not None:
-                self.db.execute("UPDATE checkpoint SET cursor = ? WHERE singleton = 1", (cursor,))
-            if journal_time is not None:
-                monitoring.observed(self.db, "Collecte Falco", journal_time)
-
-    def derived(self, native_id, event, proofs=(), *, batch=None, correlate=False, known_ssh=False):
-        source = event["source"]
-        event_id = hashlib.sha256(f"{source}\0{native_id}".encode()).hexdigest()
-        existing = self.db.execute("SELECT alert_id FROM evidence_origins WHERE source=? AND native_id=?",
-                                   (source, native_id)).fetchone()
-        target = existing[0] if existing else self.correlated_falco(event) if correlate else None
-        created = False
-        if target is None:
-            wall_time = time.time()
-            created = self.store_event(
-                None, json.dumps(event), None, event, wall_time, 0, False, event_id=event_id, batch=batch,
-                known_ssh=known_ssh,
-            )
-            target = event_id
-        self.db.execute("INSERT OR IGNORE INTO evidence_origins VALUES (?,?,?)", (source, native_id, target))
-        self.attach_evidence(target, source, native_id, proofs)
-        return created
-
-    def attach_evidence(self, target, source, native_id, proofs):
-        self.db.executemany("INSERT OR IGNORE INTO event_evidence VALUES (?,?,?,?)",
-                            ((target, source, f"{native_id}:{key}", raw) for key, raw in proofs))
-
-    def correlated_falco(self, event):
-        fields = event["output_fields"]
-        operation, path = fields.get("evt.type"), fields.get("fd.name")
-        pid, uid = fields.get("proc.pid"), fields.get("user.uid")
-        if not operation or not path or pid is None or uid is None:
-            return None
-        matches = self.db.execute("""
-            SELECT id FROM events
-            WHERE collected_at>=? AND cursor IS NOT NULL AND hostinger_telemetry=0
-              AND raw ->> '$.rule' IN ('Falco Configuration Tampering','SSH Authorized Keys Modification')
-              AND raw ->> '$.priority' IN ('Critical','Alert','Emergency')
-              AND abs((julianday(raw ->> '$.time') - julianday(?))*86400.0) <= 1
-              AND raw ->> '$.output_fields."proc.pid"' = ?
-              AND raw ->> '$.output_fields."user.uid"' = ?
-              AND raw ->> '$.output_fields."evt.type"' = ?
-              AND ? IN (raw ->> '$.output_fields."fd.name"', raw ->> '$.output_fields."fs.path.name"',
-                        raw ->> '$.output_fields."fs.path.target"', raw ->> '$.output_fields."fs.path.source"')
-            LIMIT 2
-        """, (time.time() - 30, event["time"], pid, uid, operation, path)).fetchall()
-        return matches[0][0] if len(matches) == 1 else None
-
-    def queue_burst(self, key, event_id, route, now, at):
-        # The first message is immutable, even while Discord is sending it.
-        # Only subsequent events share a deferred summary.
-        window = audit_source.BURST_SECONDS
-        burst = self.db.execute("""
-            SELECT first_id, summary_id, deadline FROM netfilter_bursts
-            WHERE group_key=? AND deadline>? AND deadline<=? AND started<=? AND started>?
-              AND (summary_id IS NULL OR EXISTS (SELECT 1 FROM outbox WHERE id=summary_id AND attempts=0))
-            ORDER BY deadline DESC LIMIT 1
-        """, (key, now, now + window, at, at - window)).fetchone()
-        if burst is None:
-            self.db.execute("""
-                INSERT INTO netfilter_bursts(first_id,group_key,started,deadline) VALUES (?,?,?,?)
-            """, (event_id, key, at, now + window))
-            due = now
-        elif burst["summary_id"] is None:
-            self.db.execute("UPDATE netfilter_bursts SET summary_id=? WHERE first_id=?",
-                            (event_id, burst["first_id"]))
-            due = burst["deadline"]
-        else:
-            self.db.execute("UPDATE outbox SET event_count=event_count+1 WHERE id=?", (burst["summary_id"],))
-            return burst["summary_id"]
-        self.db.execute("INSERT INTO outbox(id,route,due,next_attempt) VALUES (?,?,?,?)", (event_id, route, due, due))
-        return event_id
-
-    def store_event(self, cursor, raw, journal_host, event, now, notice_window, hostinger, *,
-                    event_id=None, batch=None, known_ssh=False):
-        if event_id is None:
-            event_id = hashlib.sha256(cursor.encode("ascii")).hexdigest() if cursor is not None else uuid.uuid4().hex
-        inserted = self.db.execute(
-            """INSERT INTO events(id, cursor, raw, journal_host, collected_at, hostinger_telemetry, known_ssh)
-               VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
-            (event_id, cursor, raw, journal_host, now, hostinger, known_ssh),
-        )
-        route, _ = POLICY[event["priority"]]
-        if not inserted.rowcount:
-            return False
-        if hostinger or known_ssh or route is None:
-            return True
-        notice_key = None
-        due = now
-        if batch is not None:
-            notice_key = hashlib.sha256(json.dumps([event["source"], event["priority"], batch]).encode()).hexdigest()
-            if batch[0] == "parent":
-                notification_id = self.queue_burst(notice_key, event_id, route, now,
-                                                   datetime.fromisoformat(event["time"]).timestamp())
-                self.db.execute("UPDATE events SET notification_id=? WHERE id=?", (notification_id, event_id))
-                return True
-            due += 3
-        elif event["priority"] == "Notice" and notice_window:
-            identity = json.dumps(details(event, journal_host), sort_keys=True)
-            notice_key = hashlib.sha256(identity.encode()).hexdigest()
-            due += notice_window
-        group = None
-        if notice_key:
-            group = self.db.execute(
-                "SELECT id FROM outbox WHERE notice_key = ? AND due > ?", (notice_key, now),
-            ).fetchone()
-        if group:
-            notification_id = group["id"]
-            self.db.execute("UPDATE outbox SET event_count = event_count + 1 WHERE id = ?", (notification_id,))
-        else:
-            notification_id = event_id
-            self.db.execute(
-                "INSERT INTO outbox(id, route, notice_key, due, next_attempt) VALUES (?, ?, ?, ?, ?)",
-                (notification_id, route, notice_key, due, due),
-            )
-        self.db.execute("UPDATE events SET notification_id = ? WHERE id = ?", (notification_id, event_id))
-        return True
-
-    def pending(self, route):
-        item = self.db.execute("""
-            SELECT outbox.*, events.cursor, events.raw, events.journal_host, b.first_id
-            FROM outbox JOIN events USING (id)
-            LEFT JOIN netfilter_bursts b ON b.summary_id=outbox.id
-            WHERE route=? AND next_attempt<=?
-              AND NOT EXISTS (SELECT 1 FROM outbox first WHERE first.id=b.first_id)
-            ORDER BY next_attempt, due, outbox.rowid LIMIT 1
-        """, (route, time.time())).fetchone()
-        if not item or not item["first_id"]:
-            return item
-        # The immutable event rows are also the source of the summary on retries.
-        summary = self.db.execute("""
-            SELECT min(raw ->> '$.time') AS start, max(raw ->> '$.time') AS end,
-                   count(DISTINCT raw ->> '$.output_fields."proc.pid"') AS processes,
-                   count(*) AS total
-            FROM events WHERE notification_id IN (?,?)
-        """, (item["first_id"], item["id"])).fetchone()
-        operations = self.db.execute("""
-            SELECT raw ->> '$.output_fields."audit.action"' AS action, count(*)
-            FROM events WHERE notification_id IN (?,?) GROUP BY action ORDER BY action
-        """, (item["first_id"], item["id"])).fetchall()
-        return dict(item, summary=summary, operations=operations)
-
-    def retry(self, item, minimum_delay=0):
-        delay = max(minimum_delay, min(300, 2 ** min(item["attempts"] + 1, 9)))
-        with self.db:
-            self.db.execute(
-                "UPDATE outbox SET attempts = attempts + 1, next_attempt = ? WHERE id = ?",
-                (time.time() + delay, item["id"]),
-            )
-
-    def delivered(self, notification_id, channel_id=None, message_id=None, settings=None):
-        with self.db:
-            route = self.db.execute("SELECT route, due FROM outbox WHERE id = ?", (notification_id,)).fetchone()
-            if route is None:
-                return
-            if channel_id is not None and message_id is not None:
-                self.db.execute("""
-                    INSERT INTO notification_messages(alert_id, channel_id, message_id) VALUES (?, ?, ?)
-                """, (notification_id, str(channel_id), str(message_id)))
-            now = time.time()
-            self.db.execute("INSERT OR REPLACE INTO last_delivery VALUES (?,?,?)",
-                            (route["route"], max(0, now - route["due"]), now))
-            self.db.execute("DELETE FROM outbox WHERE id = ?", (notification_id,))
-            if route["route"] == "critical" and settings and settings["enabled"]:
-                _, state = investigations.enqueue(self.db, notification_id, settings, automatic=True)
-                if state == "skipped":
-                    LOG.warning("Plafond automatique atteint pour l’alerte %s.", notification_id)
-
-    def prune(self, retention_days):
-        with self.db:
-            self.db.execute(
-                """DELETE FROM events WHERE collected_at < ? AND NOT EXISTS
-                   (SELECT 1 FROM outbox WHERE id = events.notification_id)
-                   AND NOT EXISTS (SELECT 1 FROM netfilter_bursts b JOIN outbox o ON o.id=b.summary_id
-                                   WHERE b.first_id=events.id)
-                   AND NOT EXISTS (SELECT 1 FROM investigations WHERE alert_id = events.id
-                                   AND (state IN ('queued', 'running') OR
-                                        (state IN ('done', 'failed') AND published_at IS NULL AND publication_failed = 0)))
-                   AND NOT EXISTS (SELECT 1 FROM investigations i JOIN events e ON e.id = i.alert_id
-                                   WHERE e.notification_id = events.id AND i.state IN ('queued', 'running'))""",
-                (time.time() - retention_days * 86_400,),
-            )
-            cutoff = time.time() - retention_days * 86_400
-            self.db.execute("DELETE FROM ssh_attempts WHERE at < ?", (cutoff,))
-            self.db.execute("DELETE FROM ssh_bursts WHERE notified_at < ?", (cutoff,))
-
-
 async def collect_journal(store, settings, test_requested):
     monitors = settings.get("monitoring", monitoring.DEFAULTS)
     while True:
@@ -568,6 +164,11 @@ async def follow_falco(store, settings, test_requested, monitors):
     previous_gap = None
     next_prune = 0
     notice_window = settings["notice_window_seconds"]
+
+    def process(entry, cursor, _at):
+        store.record_falco(cursor, entry.field(b"MESSAGE"), entry.field(b"_HOSTNAME"),
+                           notice_window, settings["filter_hostinger_telemetry"])
+
     with closing(Journal()) as journal:
         cursor, since_us = store.checkpoint()
         available, lost = journal.seek(cursor, since_us)
@@ -580,6 +181,8 @@ async def follow_falco(store, settings, test_requested, monitors):
                     with store.db:
                         monitoring.gap(store, "Collecte Falco", cursor, monitors)
                 previous_gap = cursor
+            # Only a new seek can establish another gap. Ordinary batches advance the cursor.
+            lost = False
             if test_requested.is_set():
                 raw = json.dumps({
                     "priority": "Warning", "rule": "Test de la liaison Discord", "source": "diagnostic-local",
@@ -591,16 +194,10 @@ async def follow_falco(store, settings, test_requested, monitors):
             if time.monotonic() >= next_prune:
                 store.prune(settings["retention_days"])
                 next_prune = time.monotonic() + 3600
-            for _ in range(64):
-                if not available:
-                    break
-                cursor = journal.cursor()
-                store.collect(
-                    cursor, journal.field(b"MESSAGE"), journal.field(b"_HOSTNAME"), notice_window,
-                    filter_hostinger_telemetry=settings["filter_hostinger_telemetry"],
-                    journal_time=journal.realtime() / 1e6,
-                )
-                available = journal.next()
+            if available:
+                with store.db:
+                    cursor, timestamp_us, available = consume_batch(journal, process)
+                    store.advance_falco(cursor, timestamp_us / 1e6)
             await asyncio.sleep(0 if available else 0.5)
             if journal.invalidated():
                 available, lost = journal.seek(cursor, since_us)

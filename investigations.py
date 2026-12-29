@@ -4,68 +4,13 @@ import asyncio
 import logging
 import math
 import time
-import uuid
 
 import discord
 
 from dfir import AnalysisError, encode, request, validate
+from persistence import enqueue as enqueue
 
 LOG = logging.getLogger("agentic-cyber-defense")
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS notification_messages (
-    alert_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
-    channel_id TEXT NOT NULL,
-    message_id TEXT NOT NULL UNIQUE,
-    acknowledged_at REAL
-);
-CREATE TABLE IF NOT EXISTS investigations (
-    id TEXT PRIMARY KEY,
-    alert_id TEXT NOT NULL UNIQUE REFERENCES events(id) ON DELETE CASCADE,
-    state TEXT NOT NULL,
-    auto_at REAL,
-    due REAL NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    duration REAL,
-    result TEXT,
-    evidence TEXT,
-    failure TEXT,
-    publication_attempts INTEGER NOT NULL DEFAULT 0,
-    published_at REAL,
-    publication_failed INTEGER NOT NULL DEFAULT 0,
-    completed_at REAL
-);
-CREATE INDEX IF NOT EXISTS investigation_due ON investigations(state, due);
-CREATE INDEX IF NOT EXISTS investigation_auto ON investigations(auto_at);
-"""
-
-
-def enqueue(db, alert_id, settings, *, automatic=False, now=None):
-    now = time.time() if now is None else now
-    existing = db.execute("SELECT id, state FROM investigations WHERE alert_id = ?", (alert_id,)).fetchone()
-    if existing:
-        if not automatic and existing["state"] in {"failed", "skipped"}:
-            db.execute("""
-                UPDATE investigations SET state = 'queued', due = ?, attempts = 0, duration = NULL,
-                    result = NULL, evidence = NULL, failure = NULL, publication_attempts = 0,
-                    published_at = NULL, publication_failed = 0
-                WHERE id = ?
-            """, (now, existing["id"]))
-            return existing["id"], "queued"
-        return tuple(existing)
-    investigation_id = uuid.uuid4().hex
-    state, auto_at = "queued", None
-    if automatic:
-        used = db.execute("SELECT count(*) FROM investigations WHERE auto_at > ?", (now - 3600,)).fetchone()[0]
-        if used >= settings["automatic_per_hour"]:
-            state = "skipped"
-        else:
-            auto_at = now
-    db.execute("""
-        INSERT INTO investigations(id, alert_id, state, auto_at, due, failure)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (investigation_id, alert_id, state, auto_at, now,
-          "plafond horaire des analyses automatiques atteint" if state == "skipped" else None))
-    return investigation_id, state
 
 
 def recover(db, settings):

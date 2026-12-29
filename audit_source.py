@@ -9,35 +9,16 @@ import time
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
-from monitoring import event, gap, observed, transition
+from monitoring import event, gap, transition
+from persistence import observed
 
 LOG_PATH = Path("/var/log/audit/audit.log")
 SOURCE = "Collecte Auditd"
 QUIET_SECONDS = 3
 BATCH_SIZE = 128
-BURST_SECONDS = 15
 MAX_LINE = 256 * 1024
 RECORD = re.compile(rb"^type=([A-Z_0-9]+) msg=audit\(([0-9]{1,10}\.[0-9]{1,9}):([0-9]{1,20})\): ?")
 FIELD = re.compile(r'(?:^|[\s\x27])([a-z][a-z0-9_-]*)=(?:"([^"\r\n]*)"|([^\s\x27"]+))')
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS audit_position (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1), device INTEGER, inode INTEGER,
-    offset INTEGER NOT NULL, anchor BLOB NOT NULL, skipping INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS audit_records (
-    native_id TEXT NOT NULL, digest BLOB NOT NULL, raw BLOB NOT NULL,
-    kind TEXT NOT NULL, seen_at REAL NOT NULL, PRIMARY KEY(native_id,digest)
-);
-CREATE INDEX IF NOT EXISTS audit_end ON audit_records(kind) WHERE kind='EOE';
-CREATE INDEX IF NOT EXISTS audit_age ON audit_records(seen_at);
-CREATE TABLE IF NOT EXISTS netfilter_bursts (
-    first_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
-    group_key TEXT NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL,
-    summary_id TEXT UNIQUE REFERENCES events(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS burst_window ON netfilter_bursts(group_key, deadline);
-CREATE INDEX IF NOT EXISTS notification_members ON events(notification_id);
-"""
 # Linux x86-64 and compat x86 syscall numbers. Ambiguous writes stay labelled as access.
 MUTATIONS = {
     "c000003e": {76, 77, 82, 83, 84, 85, 86, 87, 88, 90, 91, 92, 93, 94, 188, 189, 190,
