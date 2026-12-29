@@ -29,6 +29,8 @@ Was a change to a Falco service unit authorized maintenance or an attempt to dis
 | Auditd files | Selected account, privilege, persistence, firewall and logging changes. The collector distinguishes opening a file for writing from confirming a change. | Opt-in, subject to audit policy |
 | systemd and health probes | Service failures, recoveries and collection gaps. Checks cover Falco, Auditd, journald and the worker socket. | Opt-in |
 
+By default, every successful SSH login triggers a notification. Optional [SSH profiles](docs/operations.md#known-ssh-logins) keep a matching login local when the account, exact source IP and ED25519 fingerprint agree and no recent failure was recorded from that address. The collector retains the original evidence and reports these logins separately.
+
 **Emergency, Alert and Critical** go to the critical-alerts channel. **Error, Warning and Notice** go to security-alerts. Informational and Debug stay local. The collector groups recurring Falco notices and related Netfilter events while preserving individual records.
 
 The optional [Hostinger profile](docs/operations.md#mission-07--hostinger-telemetry-tuning) keeps exact matches in SQLite, counts them separately and skips notification and automatic investigation. Manual review remains available. The profile checks execution context and command-line hashes. A replacement payload with identical metadata could still match.
@@ -159,7 +161,7 @@ Only the configured member of the private server can interact. Use guild-scoped 
 | --- | --- |
 | `/status` | Shows source and unit health, continuity gaps, latest alert, queues and active errors. A listening socket alone cannot confirm model availability. |
 | `/investigate alerte:<alert-id>` | Requests analysis of a stored alert when enabled. Repeated requests return the existing job or requeue a failed or skipped job. |
-| `/report periode:<1h\|6h\|24h\|7d>` | Counts alerts by priority and source, known Hostinger activity, successful investigations and acknowledgements. |
+| `/report periode:<1h\|6h\|24h\|7d>` | Counts alerts by priority and source, known SSH logins, known Hostinger activity, successful investigations and acknowledgements. |
 | **Investigate** | Requests analysis of the original alert. |
 | **Acknowledge** | Records when the operator first acknowledged the notification. |
 

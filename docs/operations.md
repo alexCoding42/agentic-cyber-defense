@@ -89,6 +89,19 @@ Falco keeps its existing notification policy and cursor. The additional readers 
 
 Critical notifications remain eligible for automatic investigation after delivery under the existing rate limit. Warning investigations are available on request. `/status` distinguishes component failures and work currently retried from previous gaps or failures. A listening worker socket confirms socket availability. Authentication and the remote service are verified through investigation outcomes. `/report` shows totals by priority and source, the known Hostinger count, completed investigations, and acknowledgements. Existing slash commands, buttons, authorization and credential handling apply to the added detections.
 
+### Known SSH logins
+
+The optional `ssh_local_only` list under `[monitoring]` affects Discord delivery for future OpenSSH successes. Keep `ssh_enabled = true`. With an empty or omitted list, all successes continue to notify. Each entry binds a single account to one IP address and one ED25519 public key fingerprint. See the [synthetic example](../config.example.toml). Use the host configuration only. Keep real addresses, fingerprints and journal records out of Git.
+
+1. Verify the source device and the account independently. Compare the public key fingerprint on the approved client with the fingerprint logged by the server. A history of successful logins alone does not establish authorization. Add one entry per approved combination. Avoid wildcards and networks.
+2. Before an approved rollout, back up the installed `main.py`, `monitoring.py`, `discord_actions.py`, TOML and live SQLite database using the [backup procedure](#back-up). Install the three modules together with the reviewed configuration and restart only the collector. No OpenSSH changes are required.
+3. Check startup logs, source health, and Discord availability. Verify the next expected login appears in `events` with `known_ssh = 1`, a null `notification_id` and linked `event_evidence`. Confirm the separate count in `/report`. The ID remains available for manual investigation. Existing notifications and evidence stay intact.
+4. To resume all notifications, remove the option or set it to `[]` and restart the collector in an approved window. For a code rollback restore all three modules and the previous TOML together. Keep the current database. The added column defaults to zero. Earlier code will count historical known logins as alerts in reports. Neither rollback replays these logins to Discord.
+
+The match requires a complete `Accepted publickey` line ending in `ssh2: ED25519 SHA256:…` from the monitored unit and executable. Any recorded authentication failure from that address during `ssh_window_seconds` keeps the success visible, even below the failure threshold. Missing fingerprints, other methods, new keys and new addresses continue to notify. A malformed profile disables the whole exception list and logs a generic error. Invalid TOML can still prevent startup.
+
+The server cannot identify a desktop application from this message. Any client with the matching account, key and source address can match, including a compromised device. Reassess profiles on device or key changes. Auditd, Falco, system health and failure burst detection retain their own routing.
+
 ### Optional Auditd access
 
 On the target VPS, `systemd-journald-audit.socket` is disabled and the journal query for `_TRANSPORT=audit` returned zero entries. `/var/log/audit` is owned by `root:adm`, and the collector cannot read its files with its current supplementary groups.
