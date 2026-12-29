@@ -31,7 +31,7 @@ Was a change to a Falco service unit authorized maintenance or an attempt to dis
 
 By default, every successful SSH login triggers a notification. Optional [SSH profiles](docs/operations.md#known-ssh-logins) keep a matching login local when the account, exact source IP and ED25519 fingerprint agree and no recent failure was recorded from that address. The collector retains the original evidence and reports these logins separately.
 
-**Emergency, Alert and Critical** go to the critical-alerts channel. **Error, Warning and Notice** go to security-alerts. Informational and Debug stay local. The collector groups recurring Falco notices and related Netfilter events while preserving individual records.
+**Emergency, Alert and Critical** go to the critical-alerts channel. **Error, Warning and Notice** go to security-alerts. Informational and Debug stay local. The collector groups recurring Falco notices. For [attributed Netfilter bursts](docs/operations.md#mission-08-collection-and-notification-reliability), it queues the first alert immediately and summarizes related changes after 15 seconds. Individual records stay available.
 
 The optional [Hostinger profile](docs/operations.md#mission-07--hostinger-telemetry-tuning) keeps exact matches in SQLite, counts them separately and skips notification and automatic investigation. Manual review remains available. The profile checks execution context and command-line hashes. A replacement payload with identical metadata could still match.
 
@@ -159,13 +159,15 @@ Only the configured member of the private server can interact. Use guild-scoped 
 
 | Control | Behavior |
 | --- | --- |
-| `/status` | Shows source and unit health, continuity gaps, latest alert, queues and active errors. A listening socket alone cannot confirm model availability. |
+| `/status` | Shows source and unit health, last observed read delays, Auditd backlog, Discord delivery delays, continuity gaps, latest alert and active errors. A listening socket alone cannot confirm model availability. |
 | `/investigate alerte:<alert-id>` | Requests analysis of a stored alert when enabled. Repeated requests return the existing job or requeue a failed or skipped job. |
 | `/report periode:<1h\|6h\|24h\|7d>` | Counts alerts by priority and source, known SSH logins, known Hostinger activity, successful investigations and acknowledgements. |
 | **Investigate** | Requests analysis of the original alert. |
 | **Acknowledge** | Records when the operator first acknowledged the notification. |
 
 ## Testing and validation
+
+The [test workflow](.github/workflows/tests.yml) runs on pull requests and pushes to main. It requires the native journal fixture and fails on skipped tests. [Mission 08 tests](tests/test_mission08.py) exercise sustained ingestion, burst summaries, recovery and queue metrics.
 
 Run the Python unittest suite from the repository root.
 

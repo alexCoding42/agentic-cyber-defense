@@ -9,10 +9,13 @@ import time
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
-from monitoring import event, gap, transition
+from monitoring import event, gap, observed, transition
 
 LOG_PATH = Path("/var/log/audit/audit.log")
 SOURCE = "Collecte Auditd"
+QUIET_SECONDS = 3
+BATCH_SIZE = 128
+BURST_SECONDS = 15
 MAX_LINE = 256 * 1024
 RECORD = re.compile(rb"^type=([A-Z_0-9]+) msg=audit\(([0-9]{1,10}\.[0-9]{1,9}):([0-9]{1,20})\): ?")
 FIELD = re.compile(r'(?:^|[\s\x27])([a-z][a-z0-9_-]*)=(?:"([^"\r\n]*)"|([^\s\x27"]+))')
@@ -25,6 +28,15 @@ CREATE TABLE IF NOT EXISTS audit_records (
     native_id TEXT NOT NULL, digest BLOB NOT NULL, raw BLOB NOT NULL,
     kind TEXT NOT NULL, seen_at REAL NOT NULL, PRIMARY KEY(native_id,digest)
 );
+CREATE INDEX IF NOT EXISTS audit_end ON audit_records(kind) WHERE kind='EOE';
+CREATE INDEX IF NOT EXISTS audit_age ON audit_records(seen_at);
+CREATE TABLE IF NOT EXISTS netfilter_bursts (
+    first_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    group_key TEXT NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL,
+    summary_id TEXT UNIQUE REFERENCES events(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS burst_window ON netfilter_bursts(group_key, deadline);
+CREATE INDEX IF NOT EXISTS notification_members ON events(notification_id);
 """
 # Linux x86-64 and compat x86 syscall numbers. Ambiguous writes stay labelled as access.
 MUTATIONS = {
@@ -112,6 +124,29 @@ def target_rule(path):
     return None
 
 
+def netfilter_group(net, syscall):
+    """Only combine different processes when the audit trail identifies a common actor."""
+    pid = number(net.get("pid"))
+    command, table, family = net.get("comm"), net.get("table"), net.get("family")
+    if not all((pid, command, table, family)) or pid >= 4294967295:
+        return None
+    if syscall is None:
+        # Legacy single-process records without a companion SYSCALL.
+        return ("process", pid, command, table, family)
+    parent = number(syscall.get("ppid"))
+    actor = tuple(number(syscall.get(key)) for key in ("uid", "euid", "auid", "ses"))
+    exe = syscall.get("exe")
+    base = re.fullmatch(r"(filter|nat|raw|mangle|security)(?::[0-9]+)?", table)
+    if (syscall.get("success") != "yes" or number(syscall.get("pid")) != pid
+            or not parent or parent <= 1 or parent == pid or parent >= 4294967295
+            or any(value is None or value > 4294967295 for value in actor)
+            or 4294967295 in actor[:2] or (actor[2] == 4294967295) != (actor[3] == 4294967295)
+            or exe not in ("/usr/sbin/xtables-nft-multi", "/usr/sbin/xtables-legacy-multi")
+            or (command, family) not in (("iptables", "2"), ("ip6tables", "10")) or not base):
+        return None
+    return ("parent", parent, actor, exe, command, base[1], family)
+
+
 def classification(native, records, settings):
     types = {}
     for raw in records:
@@ -164,9 +199,10 @@ def classification(native, records, settings):
             fields["proc.pid"] = pid
         fields.update({"audit.action": net["op"], "proc.name": net.get("comm"), "audit.table": net.get("table"),
                        "audit.family": net.get("family")})
-        # Same process, table, and family in one short window share a message, with every record retained.
-        group = (pid, net.get("comm"), net.get("table"), net.get("family"))
-        return event("auditd", "Règles Netfilter modifiées", default, at, fields), group if all(group) else None
+        group = None
+        if len(types["NETFILTER_CFG"]) == 1 and len(types.get("SYSCALL", ())) <= 1:
+            group = netfilter_group(net, syscall if "SYSCALL" in types else None)
+        return event("auditd", "Règles Netfilter modifiées", default, at, fields), group
 
     if syscall.get("success") != "yes":
         return None
@@ -251,7 +287,8 @@ def ingest(store, path, settings):
             first = (mark["device"], mark["inode"], offset, mark["anchor"].hex())
             gap(store, SOURCE, str(first), settings)
             index, offset, skipping = (index if index is not None else 0), 0, False
-        remaining = 128
+        remaining = BATCH_SIZE
+        last_event = None
         for info, handle in files[index:]:
             handle.seek(offset)
             while remaining:
@@ -273,6 +310,7 @@ def ingest(store, path, settings):
                     header = record_header(raw)
                     if header:
                         native, kind, _ = header
+                        last_event = float(native.split(":")[0])
                         db.execute("INSERT OR IGNORE INTO audit_records VALUES (?,?,?,?,?)",
                                    (native, hashlib.sha256(raw).digest(), raw, kind, time.time()))
                 remaining -= 1
@@ -284,8 +322,8 @@ def ingest(store, path, settings):
             if not remaining:
                 break
             offset, skipping = 0, False
-        if remaining < 128:
-            db.execute("UPDATE source_health SET last_seen=? WHERE component=?", (time.time(), SOURCE))
+        if last_event is not None:
+            observed(db, SOURCE, last_event)
         return not remaining
 
 
@@ -297,13 +335,27 @@ def valid_position(file, offset, anchor):
     return handle.read(len(anchor)) == anchor
 
 
-def flush(store, settings):
+def flush(store, settings, *, catching_up=False):
     db = store.db
     with db:
+        # End markers are conclusive even during replay. A wall clock timeout
+        # alone could split an event whose remaining lines are still unread.
         groups = db.execute("""
-            SELECT native_id FROM audit_records GROUP BY native_id
-            HAVING max(seen_at) < ? OR max(kind='EOE')=1 LIMIT 128
-        """, (time.time() - 3,)).fetchall()
+            SELECT DISTINCT native_id FROM audit_records WHERE kind='EOE' ORDER BY rowid LIMIT ?
+        """, (BATCH_SIZE,)).fetchall()
+        if len(groups) < BATCH_SIZE:
+            cutoff = time.time() - QUIET_SECONDS
+            watermark = float("inf")
+            if catching_up:
+                row = db.execute("SELECT last_seen FROM source_health WHERE component=?", (SOURCE,)).fetchone()
+                watermark = (row[0] if row and row[0] else 0) - QUIET_SECONDS
+            groups.extend(db.execute("""
+                SELECT DISTINCT r.native_id FROM audit_records r
+                WHERE r.seen_at < ? AND CAST(r.native_id AS REAL) < ?
+                AND NOT EXISTS (SELECT 1 FROM audit_records s WHERE s.native_id=r.native_id
+                                AND (s.seen_at >= ? OR s.kind='EOE'))
+                ORDER BY r.seen_at, r.rowid LIMIT ?
+            """, (cutoff, watermark, cutoff, BATCH_SIZE - len(groups))))
         for (native,) in groups:
             records = db.execute("SELECT digest,raw FROM audit_records WHERE native_id=? ORDER BY rowid", (native,)).fetchall()
             proofs = [(digest.hex(), raw) for digest, raw in records]
@@ -317,18 +369,17 @@ def flush(store, settings):
                 if target:
                     store.attach_evidence(target[0], "auditd", native, proofs)
             db.execute("DELETE FROM audit_records WHERE native_id=?", (native,))
-    return len(groups) == 128
+    return len(groups) == BATCH_SIZE
 
 
 async def follow(store, settings, path=LOG_PATH):
     while True:
         try:
-            pending = ingest(store, path, settings)
-            if not pending:
-                pending = flush(store, settings)
+            catching_up = ingest(store, path, settings)
+            more_groups = flush(store, settings, catching_up=catching_up)
         except OSError:
             with store.db:
                 transition(store, SOURCE, "unavailable", "lecture de la piste Auditd indisponible", settings)
             await asyncio.sleep(5)
         else:
-            await asyncio.sleep(0 if pending else 1)
+            await asyncio.sleep(0 if catching_up or more_groups else 1)

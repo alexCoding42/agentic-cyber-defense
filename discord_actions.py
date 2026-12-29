@@ -10,6 +10,7 @@ from collections import Counter
 import discord
 from discord import app_commands
 
+from audit_source import BATCH_SIZE, QUIET_SECONDS
 from dfir import ID
 from investigations import enqueue
 
@@ -111,6 +112,25 @@ class AlertControls(discord.ui.View):
         await interaction.response.send_message(message, ephemeral=True)
 
 
+def queue_status(db, now):
+    pending, due = db.execute("SELECT count(*), min(due) FROM outbox").fetchone()
+    lines = [f"Notifications en attente · {pending}"]
+    if due is not None:
+        lines.append(f"Retard Discord maximal · {max(0, int(now - due))} s")
+    last = db.execute("SELECT delay FROM last_delivery ORDER BY delivered_at DESC LIMIT 1").fetchone()
+    if last:
+        lines.append(f"Dernière livraison après échéance · {last[0]:.1f} s")
+    records, groups, oldest = db.execute("""
+        SELECT count(*), count(DISTINCT native_id), min(seen_at) FROM audit_records
+    """).fetchone()
+    age = max(0, int(now - oldest)) if oldest is not None else 0
+    lines.append(f"Auditd en attente · {groups} événements, {records} lignes · plus ancienne {age} s")
+    # Two full batches past two quiet periods indicate pressure, not an outage.
+    if records >= 2 * BATCH_SIZE and age >= 2 * QUIET_SECONDS:
+        lines.append("Auditd · saturation possible")
+    return lines
+
+
 class Actions:
     def __init__(self, bot, db, ids, settings):
         self.bot = bot
@@ -185,7 +205,7 @@ class Actions:
     async def status(self, interaction: discord.Interaction):
         if not await self.authorize(interaction):
             return
-        raw = self.db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+        lines = queue_status(self.db, time.time())
         counts = dict(self.db.execute("SELECT state, count(*) FROM investigations GROUP BY state"))
         failures = self.db.execute(
             "SELECT count(*) FROM investigations WHERE publication_failed = 1"
@@ -194,20 +214,21 @@ class Actions:
             SELECT duration, state FROM investigations WHERE duration IS NOT NULL AND state IN ('done','failed')
             ORDER BY rowid DESC LIMIT 1
         """).fetchone()
-        lines = [f"Notifications en attente · {raw}",
-                 f"Investigations IA · {'activées' if self.settings['enabled'] else 'désactivées'}"]
+        lines.append(f"Investigations IA · {'activées' if self.settings['enabled'] else 'désactivées'}")
         lines.extend(f"{label.capitalize()} · {counts.get(state, 0)}" for state, label in STATES.items())
         lines.append(f"Publications en échec · {failures}")
         if last:
             lines.append(f"Dernière analyse (historique) · {STATES[last['state']]} en {last['duration']:.1f} s")
         state = self.db.execute("""
-            SELECT component,state,last_gap,last_seen FROM source_health ORDER BY component
+            SELECT component,state,last_gap,last_seen,last_lag FROM source_health ORDER BY component
         """).fetchall()
         active = []
-        for component, status, last_gap, last_seen in state:
+        for component, status, last_gap, last_seen, lag in state:
             outcome = f"{component} · {HEALTH_STATES[status]}"
             if last_seen and status != "disabled":
                 outcome += f" · dernière entrée <t:{int(last_seen)}:R>"
+            if lag is not None and status != "disabled":
+                outcome += f" · délai à la lecture {lag:.1f} s"
             lines.append(outcome)
             if last_gap:
                 lines.append(f"Dernière rupture · {component} · <t:{int(last_gap)}:R>")
@@ -228,7 +249,11 @@ class Actions:
         if retrying_ia:
             active.append("investigations IA en reprise")
         lines.append("Erreurs actives · " + (", ".join(active) if active else "aucune détectée"))
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        content = "\n".join(lines)
+        if len(content.encode("utf-16-le")) // 2 > 2000:
+            await interaction.response.send_message(embed=discord.Embed(description=content), ephemeral=True)
+        else:
+            await interaction.response.send_message(content, ephemeral=True)
 
     @app_commands.choices(periode=[app_commands.Choice(name=value, value=value) for value in PERIODS])
     async def report(self, interaction: discord.Interaction, periode: app_commands.Choice[str]):

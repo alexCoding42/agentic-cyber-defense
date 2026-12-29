@@ -259,13 +259,29 @@ def make_embed(item, token):
     title = f"Alerte {source}" if source else ("Test de notification" if item["cursor"] is None else "Alerte Falco")
     embed = discord.Embed(title=title, colour=POLICY[priority][1])
     embed.add_field(name="Priorité", value=priority)
-    embed.add_field(name="Date à Paris", value=local_time.isoformat(sep=" ", timespec="seconds"))
-    if priority == "Notice" or item["event_count"] > 1:
-        embed.add_field(name="Événements", value=str(item["event_count"]))
+    summary = item["summary"] if "summary" in item.keys() else None
+    if summary:
+        embed.title = "Bilan Netfilter · première alerte incluse"
+        embed.add_field(name="Événements", value=str(summary["total"]))
+        embed.add_field(name="Processus distincts", value=str(summary["processes"]))
+        bounds = [datetime.fromisoformat(summary[k]).astimezone(PARIS).isoformat(sep=" ", timespec="milliseconds")
+                  for k in ("start", "end")]
+        embed.add_field(name="Période à Paris", value=" → ".join(bounds), inline=False)
+        embed.add_field(name="Opérations", value=" · ".join(
+            f"{action} × {count}" for action, count in item["operations"] if action in audit_source.NETFILTER_OPS
+        ) or "Indéterminées", inline=False)
+    else:
+        embed.add_field(name="Date à Paris", value=local_time.isoformat(sep=" ", timespec="seconds"))
+        if priority == "Notice" or item["event_count"] > 1:
+            embed.add_field(name="Événements", value=str(item["event_count"]))
     attempts = event["output_fields"].get("event.count")
     if type(attempts) is int:
         embed.add_field(name="Tentatives SSH", value=str(attempts))
     for label, field in details(event, item["journal_host"]).items():
+        if summary and label == "Opération Auditd":
+            continue
+        if summary and label == "Table Netfilter":
+            field = field.split(":")[0]
         value = display_value(label, field, token)
         if value:
             embed.add_field(name=label, value=value, inline=False)
@@ -305,6 +321,9 @@ class Store:
                 event_count INTEGER NOT NULL DEFAULT 1,
                 attempts INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS last_delivery (
+                route TEXT PRIMARY KEY, delay REAL NOT NULL, delivered_at REAL NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS delivery ON outbox(route, next_attempt);
             CREATE INDEX IF NOT EXISTS notice_groups ON outbox(notice_key, due);
             CREATE INDEX IF NOT EXISTS event_age ON events(collected_at);
@@ -319,6 +338,8 @@ class Store:
         self.db.executescript(investigations.SCHEMA + monitoring.SCHEMA + audit_source.SCHEMA)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute("SELECT 1 FROM pragma_table_info('source_health') WHERE name='last_lag'").fetchone():
+                self.db.execute("ALTER TABLE source_health ADD COLUMN last_lag REAL")
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(investigations)")}
             if "completed_at" not in columns:
                 self.db.execute("ALTER TABLE investigations ADD COLUMN completed_at REAL")
@@ -346,7 +367,7 @@ class Store:
             if cursor is not None:
                 self.db.execute("UPDATE checkpoint SET cursor = ? WHERE singleton = 1", (cursor,))
             if journal_time is not None:
-                self.db.execute("UPDATE source_health SET last_seen=? WHERE component='Collecte Falco'", (journal_time,))
+                monitoring.observed(self.db, "Collecte Falco", journal_time)
 
     def derived(self, native_id, event, proofs=(), *, batch=None, correlate=False, known_ssh=False):
         source = event["source"]
@@ -391,6 +412,31 @@ class Store:
         """, (time.time() - 30, event["time"], pid, uid, operation, path)).fetchall()
         return matches[0][0] if len(matches) == 1 else None
 
+    def queue_burst(self, key, event_id, route, now, at):
+        # The first message is immutable, even while Discord is sending it.
+        # Only subsequent events share a deferred summary.
+        window = audit_source.BURST_SECONDS
+        burst = self.db.execute("""
+            SELECT first_id, summary_id, deadline FROM netfilter_bursts
+            WHERE group_key=? AND deadline>? AND deadline<=? AND started<=? AND started>?
+              AND (summary_id IS NULL OR EXISTS (SELECT 1 FROM outbox WHERE id=summary_id AND attempts=0))
+            ORDER BY deadline DESC LIMIT 1
+        """, (key, now, now + window, at, at - window)).fetchone()
+        if burst is None:
+            self.db.execute("""
+                INSERT INTO netfilter_bursts(first_id,group_key,started,deadline) VALUES (?,?,?,?)
+            """, (event_id, key, at, now + window))
+            due = now
+        elif burst["summary_id"] is None:
+            self.db.execute("UPDATE netfilter_bursts SET summary_id=? WHERE first_id=?",
+                            (event_id, burst["first_id"]))
+            due = burst["deadline"]
+        else:
+            self.db.execute("UPDATE outbox SET event_count=event_count+1 WHERE id=?", (burst["summary_id"],))
+            return burst["summary_id"]
+        self.db.execute("INSERT INTO outbox(id,route,due,next_attempt) VALUES (?,?,?,?)", (event_id, route, due, due))
+        return event_id
+
     def store_event(self, cursor, raw, journal_host, event, now, notice_window, hostinger, *,
                     event_id=None, batch=None, known_ssh=False):
         if event_id is None:
@@ -409,6 +455,11 @@ class Store:
         due = now
         if batch is not None:
             notice_key = hashlib.sha256(json.dumps([event["source"], event["priority"], batch]).encode()).hexdigest()
+            if batch[0] == "parent":
+                notification_id = self.queue_burst(notice_key, event_id, route, now,
+                                                   datetime.fromisoformat(event["time"]).timestamp())
+                self.db.execute("UPDATE events SET notification_id=? WHERE id=?", (notification_id, event_id))
+                return True
             due += 3
         elif event["priority"] == "Notice" and notice_window:
             identity = json.dumps(details(event, journal_host), sort_keys=True)
@@ -432,11 +483,28 @@ class Store:
         return True
 
     def pending(self, route):
-        return self.db.execute(
-            """SELECT outbox.*, events.cursor, events.raw, events.journal_host FROM outbox JOIN events USING (id)
-               WHERE route = ? AND next_attempt <= ? ORDER BY next_attempt, due, outbox.rowid LIMIT 1""",
-            (route, time.time()),
-        ).fetchone()
+        item = self.db.execute("""
+            SELECT outbox.*, events.cursor, events.raw, events.journal_host, b.first_id
+            FROM outbox JOIN events USING (id)
+            LEFT JOIN netfilter_bursts b ON b.summary_id=outbox.id
+            WHERE route=? AND next_attempt<=?
+              AND NOT EXISTS (SELECT 1 FROM outbox first WHERE first.id=b.first_id)
+            ORDER BY next_attempt, due, outbox.rowid LIMIT 1
+        """, (route, time.time())).fetchone()
+        if not item or not item["first_id"]:
+            return item
+        # The immutable event rows are also the source of the summary on retries.
+        summary = self.db.execute("""
+            SELECT min(raw ->> '$.time') AS start, max(raw ->> '$.time') AS end,
+                   count(DISTINCT raw ->> '$.output_fields."proc.pid"') AS processes,
+                   count(*) AS total
+            FROM events WHERE notification_id IN (?,?)
+        """, (item["first_id"], item["id"])).fetchone()
+        operations = self.db.execute("""
+            SELECT raw ->> '$.output_fields."audit.action"' AS action, count(*)
+            FROM events WHERE notification_id IN (?,?) GROUP BY action ORDER BY action
+        """, (item["first_id"], item["id"])).fetchall()
+        return dict(item, summary=summary, operations=operations)
 
     def retry(self, item, minimum_delay=0):
         delay = max(minimum_delay, min(300, 2 ** min(item["attempts"] + 1, 9)))
@@ -448,13 +516,16 @@ class Store:
 
     def delivered(self, notification_id, channel_id=None, message_id=None, settings=None):
         with self.db:
-            route = self.db.execute("SELECT route FROM outbox WHERE id = ?", (notification_id,)).fetchone()
+            route = self.db.execute("SELECT route, due FROM outbox WHERE id = ?", (notification_id,)).fetchone()
             if route is None:
                 return
             if channel_id is not None and message_id is not None:
                 self.db.execute("""
                     INSERT INTO notification_messages(alert_id, channel_id, message_id) VALUES (?, ?, ?)
                 """, (notification_id, str(channel_id), str(message_id)))
+            now = time.time()
+            self.db.execute("INSERT OR REPLACE INTO last_delivery VALUES (?,?,?)",
+                            (route["route"], max(0, now - route["due"]), now))
             self.db.execute("DELETE FROM outbox WHERE id = ?", (notification_id,))
             if route["route"] == "critical" and settings and settings["enabled"]:
                 _, state = investigations.enqueue(self.db, notification_id, settings, automatic=True)
@@ -466,6 +537,8 @@ class Store:
             self.db.execute(
                 """DELETE FROM events WHERE collected_at < ? AND NOT EXISTS
                    (SELECT 1 FROM outbox WHERE id = events.notification_id)
+                   AND NOT EXISTS (SELECT 1 FROM netfilter_bursts b JOIN outbox o ON o.id=b.summary_id
+                                   WHERE b.first_id=events.id)
                    AND NOT EXISTS (SELECT 1 FROM investigations WHERE alert_id = events.id
                                    AND (state IN ('queued', 'running') OR
                                         (state IN ('done', 'failed') AND published_at IS NULL AND publication_failed = 0)))
