@@ -83,7 +83,7 @@ Falco keeps its existing notification policy and cursor. The additional readers 
 | --- | --- |
 | SSH via Journald | Successful OpenSSH logins are `Notice`. Failed authentications are counted across users per address with a rolling threshold of five in five minutes and at most one alert within that window per address. Preliminary “Invalid user” lines do not count as separate failures. Success metadata includes user, source address and authentication method when present. |
 | Auditd identity, sudoers and persistence | Successful account or group operations and confirmed changes to identity files, cron, and systemd configuration are `Warning`. Confirmed sudoers changes and explicit grants of sensitive privileges are `Critical`. A successful write-open without a confirmed change produces a separate `Warning`. Failed audit operations do not become confirmed changes. |
-| Auditd firewall and logging | Confirmed changes to watched UFW configuration and covered Netfilter operations are `Warning`. Matching Netfilter operations for one PID, command, table and family share a short notification batch. Confirmed changes to watched logging settings and destructive operations on watched log paths are `Critical`. The current host policy determines which paths can produce evidence. |
+| Auditd firewall and logging | Confirmed changes to watched UFW configuration and covered Netfilter operations are `Warning`. See [Mission 08](#mission-08-collection-and-notification-reliability) for Netfilter notification grouping. Confirmed changes to watched logging settings and destructive operations on watched log paths are `Critical`. The current host policy determines which paths can produce evidence. |
 | systemd and local health | Trusted PID 1 events and a bounded periodic query track Falco, Auditd, Journald and the worker socket. Falco is also checked through its existing loopback health endpoint. Falco and Auditd stops or verified failures are `Critical`. Collection failures and cursor gaps are `Warning`, and recovery is a `Notice`. The collector emits one notification per outage severity and one on recovery. |
 | Falco and Hostinger | The existing Falco policy and exact opt-in Hostinger match continue to apply. |
 
@@ -277,6 +277,28 @@ For an Auditd-only rollback, restore the saved `config.toml` and restart only th
 - Existing audit watches do not prove coverage for all cron directories, user units, journald and rsyslog configurations, or deletions of journal files. Any additional watches need a separate approved change. A missing cursor or a rewritten audit trail shows a continuity loss. It may not identify which process caused it.
 - The installed Falco stream-redirection rule applies to containers. The installed outbound SSH rule covers a limited host case on selected ports. A host-only variant of the stable redirection rule can be reviewed and validated separately from this collector change. [Falco default rules](https://falco.org/docs/reference/rules/default-rules/)
 - The audit-file reader supports the target host's raw local format, plain numbered rotations and x86-64 or compat x86 syscall identities. The bounded cross-source match favors separate alerts when the evidence is ambiguous. A same-context replacement of the Hostinger payload remains a classifier limitation.
+
+## Mission 08 collection and notification reliability
+
+### Auditd progress
+
+Every cycle reads up to 128 lines and then processes up to 128 eligible event groups before yielding. Explicit end markers take precedence, including during replay. Groups without an end marker require three seconds of inactivity. While the reader is catching up, the timestamp of the last record read must also be more than three seconds ahead of the group. This extra check protects partial groups when reading older files across a restart. Missing end markers remain a heuristic. Large source clock changes or substantially out-of-order lines can affect grouping.
+
+### Netfilter notifications
+
+The first attributed change enters the security queue immediately after classification. Further changes in the same 15-second window create one summary. Both event time and collection time must fit the window. A summary waits for delivery of the first alert, survives a restart and counts the first event exactly once. It shows the time range, distinct process count and operation totals. The summary identifies the first additional event for investigation. Use the local event and evidence tables to review the full group. The two notification IDs are linked by `netfilter_bursts`. The report still counts each event.
+
+Cross-process grouping requires a single successful matching syscall, a shared non-init parent PID, matching real and effective UIDs, login UID, session, xtables executable, command, network family, standard table and priority. Both login UID and session may be explicitly unset for a service. Numeric suffixes on standard table names are ignored for this comparison. Process ancestry and timing are evidence of related activity, not proof of authorization. Different or incomplete identities stay separate. Standalone Netfilter records without a syscall retain the previous three-second same-PID grouping for identical command, table and family.
+
+### Reading /status
+
+- Each reader reports the delay measured at its latest observation. The sample stays fixed while the source is idle. Check the last entry time alongside it. Clock skew can distort the delay.
+- Auditd shows staged event and line counts and the age of the oldest staged line. This excludes unread file data. The advisory saturation indicator requires at least two batches (256 lines) and two quiet periods (six seconds). These initial thresholds reflect the reader limits. Calibrate them against normal traffic before using them as service objectives.
+- Discord shows pending notification count, maximum time past the original due time and the last successful delivery delay. Deliberate grouping windows are excluded. Retry time counts toward the delay.
+
+### Upgrade and rollback
+
+After approval, [back up](#back-up) SQLite and the installed modules. Install `audit_source.py`, `monitoring.py`, `main.py` and `discord_actions.py` together and restart only the collector. No additional settings or source permissions are required. Check the four Discord channels, reader progress and queue ages. The schema adds indexes, a nullable read delay, burst metadata and the last delivery time per route. For rollback, let queued summaries drain first where possible. Restore the previous four modules together and restart the collector with the current database. An older collector can send a pending summary as an ordinary grouped event without the full breakdown.
 
 ## Back up
 

@@ -189,6 +189,12 @@ def collect_ssh(store, journal, cursor, at, settings):
         db.execute("INSERT OR REPLACE INTO ssh_bursts VALUES (?, ?)", (address, at))
 
 
+def observed(db, source, timestamp):
+    # Sample once per observation. Silence after a caught-up read is not lag.
+    db.execute("UPDATE source_health SET last_seen=?,last_lag=? WHERE component=?",
+               (timestamp, max(0, time.time() - timestamp), source))
+
+
 def transition(store, component, state, detail, settings, *, native_id=None, proof=None, at=None):
     now = time.time()
     previous = store.db.execute("""
@@ -262,7 +268,7 @@ async def follow_journal(store, source, match, consume, settings):
                             consume(store, journal, cursor, at, settings)
                             store.db.execute("UPDATE source_cursors SET cursor=?,since_us=? WHERE source=?",
                                              (cursor, journal.realtime(), source))
-                            store.db.execute("UPDATE source_health SET last_seen=? WHERE component=?", (at, source))
+                            observed(store.db, source, at)
                         available = journal.next()
                     await asyncio.sleep(0 if available else 0.5)
                     if journal.invalidated():
