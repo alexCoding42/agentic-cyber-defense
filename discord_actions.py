@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import unicodedata
+from collections import Counter
 
 import discord
 from discord import app_commands
@@ -213,7 +214,7 @@ class Actions:
             if status in ("unavailable", "unhealthy", "stopped", "failed"):
                 active.append(component)
         last_alert = self.db.execute("""
-            SELECT raw ->> '$.rule',collected_at FROM events WHERE hostinger_telemetry=0
+            SELECT raw ->> '$.rule',collected_at FROM events WHERE hostinger_telemetry=0 AND known_ssh=0
             ORDER BY collected_at DESC LIMIT 1
         """).fetchone()
         if last_alert:
@@ -237,30 +238,33 @@ class Actions:
             await interaction.response.send_message("Période inconnue.", ephemeral=True)
             return
         since = time.time() - PERIODS[periode.value]
+        priorities, sources = Counter(), Counter()
         rows = self.db.execute("""
-            SELECT e.raw ->> '$.priority' AS priority, count(*)
-            FROM events e WHERE e.collected_at >= ? AND e.hostinger_telemetry = 0 GROUP BY priority
-        """, (since,))
-        lines = [f"Bilan des {periode.value} · alertes collectées"]
-        lines.extend(f"{priority} · {count}" for priority, count in rows)
-        if len(lines) == 1:
-            lines.append("Aucune alerte collectée sur la période.")
-        sources = self.db.execute("""
-            SELECT CASE WHEN cursor IS NOT NULL THEN 'falco'
+            SELECT raw ->> '$.priority' AS priority,
+                   CASE WHEN cursor IS NOT NULL THEN 'falco'
                         WHEN raw ->> '$.source' IN ('ssh','auditd','systemd') THEN raw ->> '$.source'
                         ELSE 'diagnostic-local' END AS source,
                    count(*) AS total
-            FROM events WHERE collected_at>=? AND hostinger_telemetry=0 GROUP BY source
-        """, (since,)).fetchall()
-        lines.extend(f"Source {REPORT_SOURCES[source]} · {total}" for source, total in sources)
+            FROM events WHERE collected_at>=? AND hostinger_telemetry=0 AND known_ssh=0 GROUP BY priority, source
+        """, (since,))
+        for priority, source, total in rows:
+            priorities[priority] += total
+            sources[source] += total
+        lines = [f"Bilan des {periode.value} · alertes collectées"]
+        lines.extend(f"{priority} · {count}" for priority, count in priorities.items())
+        if not priorities:
+            lines.append("Aucune alerte collectée sur la période.")
+        lines.extend(f"Source {REPORT_SOURCES[source]} · {sources[source]}" for source in sorted(sources))
         investigated = self.db.execute("""
             SELECT count(*) FROM investigations WHERE state='done' AND coalesce(completed_at,published_at,due)>=?
         """, (since,)).fetchone()[0]
         lines.append(f"Investigations réalisées · {investigated}")
-        hostinger_count = self.db.execute(
-            "SELECT count(*) FROM events WHERE collected_at >= ? AND hostinger_telemetry = 1", (since,)
-        ).fetchone()[0]
+        hostinger_count, ssh_count = self.db.execute(
+            "SELECT count(*) FILTER (WHERE hostinger_telemetry=1), count(*) FILTER (WHERE known_ssh=1) "
+            "FROM events WHERE collected_at >= ?", (since,)
+        ).fetchone()
         lines.append(f"Télémétrie Hostinger filtrée · {hostinger_count}")
+        lines.append(f"Connexions SSH connues · {ssh_count}")
         ack = self.db.execute(
             "SELECT count(*) FROM notification_messages WHERE acknowledged_at >= ?", (since,)
         ).fetchone()[0]

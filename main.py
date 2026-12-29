@@ -293,7 +293,8 @@ class Store:
                 journal_host TEXT,
                 collected_at REAL NOT NULL,
                 notification_id TEXT,
-                hostinger_telemetry INTEGER NOT NULL DEFAULT 0
+                hostinger_telemetry INTEGER NOT NULL DEFAULT 0,
+                known_ssh INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS outbox (
                 id TEXT PRIMARY KEY REFERENCES events(id),
@@ -313,6 +314,8 @@ class Store:
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(events)")}
             if "hostinger_telemetry" not in columns:
                 self.db.execute("ALTER TABLE events ADD COLUMN hostinger_telemetry INTEGER NOT NULL DEFAULT 0")
+            if "known_ssh" not in columns:
+                self.db.execute("ALTER TABLE events ADD COLUMN known_ssh INTEGER NOT NULL DEFAULT 0")
         self.db.executescript(investigations.SCHEMA + monitoring.SCHEMA + audit_source.SCHEMA)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -345,7 +348,7 @@ class Store:
             if journal_time is not None:
                 self.db.execute("UPDATE source_health SET last_seen=? WHERE component='Collecte Falco'", (journal_time,))
 
-    def derived(self, native_id, event, proofs=(), *, batch=None, correlate=False):
+    def derived(self, native_id, event, proofs=(), *, batch=None, correlate=False, known_ssh=False):
         source = event["source"]
         event_id = hashlib.sha256(f"{source}\0{native_id}".encode()).hexdigest()
         existing = self.db.execute("SELECT alert_id FROM evidence_origins WHERE source=? AND native_id=?",
@@ -356,6 +359,7 @@ class Store:
             wall_time = time.time()
             created = self.store_event(
                 None, json.dumps(event), None, event, wall_time, 0, False, event_id=event_id, batch=batch,
+                known_ssh=known_ssh,
             )
             target = event_id
         self.db.execute("INSERT OR IGNORE INTO evidence_origins VALUES (?,?,?)", (source, native_id, target))
@@ -387,18 +391,19 @@ class Store:
         """, (time.time() - 30, event["time"], pid, uid, operation, path)).fetchall()
         return matches[0][0] if len(matches) == 1 else None
 
-    def store_event(self, cursor, raw, journal_host, event, now, notice_window, hostinger, *, event_id=None, batch=None):
+    def store_event(self, cursor, raw, journal_host, event, now, notice_window, hostinger, *,
+                    event_id=None, batch=None, known_ssh=False):
         if event_id is None:
             event_id = hashlib.sha256(cursor.encode("ascii")).hexdigest() if cursor is not None else uuid.uuid4().hex
         inserted = self.db.execute(
-            """INSERT INTO events(id, cursor, raw, journal_host, collected_at, hostinger_telemetry)
-               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
-            (event_id, cursor, raw, journal_host, now, hostinger),
+            """INSERT INTO events(id, cursor, raw, journal_host, collected_at, hostinger_telemetry, known_ssh)
+               VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
+            (event_id, cursor, raw, journal_host, now, hostinger, known_ssh),
         )
         route, _ = POLICY[event["priority"]]
         if not inserted.rowcount:
             return False
-        if hostinger or route is None:
+        if hostinger or known_ssh or route is None:
             return True
         notice_key = None
         due = now

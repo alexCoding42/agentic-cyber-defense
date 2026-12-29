@@ -3,6 +3,7 @@ import asyncio
 import http.client
 import ipaddress
 import json
+import logging
 import re
 import time
 from contextlib import closing, suppress
@@ -49,6 +50,11 @@ SSH_RESULT = re.compile(
     r"^(Accepted|Failed) ([a-z0-9][a-z0-9@._-]{0,31}) for (?:invalid user )?"
     r"([^\s]{1,128}) from ([^\s]{1,64}) port ([0-9]{1,5})(?:\s|$)", re.ASCII,
 )
+ED25519_FINGERPRINT = r"SHA256:[A-Za-z0-9+/]{43}"
+SSH_KEY_LOGIN = re.compile(
+    rf"Accepted publickey for \S+ from \S+ port [0-9]{{1,5}} ssh2: ED25519 (?P<fingerprint>{ED25519_FINGERPRINT})",
+    re.ASCII,
+)
 RULES = frozenset({
     "Connexion SSH réussie", "Échecs SSH répétés", "Comptes locaux modifiés",
     "Groupe sensible modifié", "Privilèges sensibles modifiés", "Configuration sudoers modifiée",
@@ -61,15 +67,37 @@ RULES = frozenset({
 DEFAULTS = {
     "ssh_enabled": False, "audit_enabled": False, "health_enabled": False,
     "ssh_failure_threshold": 5, "ssh_window_seconds": 300, "health_interval_seconds": 60,
+    "ssh_local_only": (),
     "ssh_priority": "Notice", "audit_priority": "Warning", "maintenance_priority": "Notice",
     "sensitive_groups": ("sudo", "adm", "docker", "lxd", "systemd-journal"),
 }
+
+
+def ssh_profiles(profiles):
+    if not isinstance(profiles, (list, tuple)):
+        raise ValueError
+    result = set()
+    for profile in profiles:
+        if not isinstance(profile, dict) or profile.keys() != {"user", "address", "fingerprint"}:
+            raise ValueError
+        user, address, fingerprint = profile["user"], profile["address"], profile["fingerprint"]
+        if (not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user)
+                or not isinstance(address, str) or "%" in address
+                or not isinstance(fingerprint, str) or not re.fullmatch(ED25519_FINGERPRINT, fingerprint)):
+            raise ValueError
+        result.add((user, str(ipaddress.ip_address(address)), fingerprint))
+    return frozenset(result)
 
 
 def options(data):
     if not isinstance(data, dict) or data.keys() - DEFAULTS.keys():
         raise ValueError("invalid monitoring configuration")
     settings = DEFAULTS | data
+    try:
+        settings["ssh_local_only"] = ssh_profiles(settings["ssh_local_only"])
+    except ValueError:
+        logging.getLogger("agentic-cyber-defense").error("Profil SSH invalide, toutes les alertes SSH sont maintenues.")
+        settings["ssh_local_only"] = frozenset()
     for name in ("ssh_enabled", "audit_enabled", "health_enabled"):
         if type(settings[name]) is not bool:
             raise ValueError(name)
@@ -111,6 +139,19 @@ def ssh_fields(message, exe, unit):
     return result, {"ssh.user": user, "ssh.address": address, "ssh.method": method, "proc.exepath": exe}
 
 
+def known_ssh_login(db, raw, fields, at, settings):
+    profiles = settings["ssh_local_only"]
+    match = SSH_KEY_LOGIN.fullmatch(raw) if profiles else None
+    address = fields["ssh.address"]
+    if not match or (fields["ssh.user"], address, match["fingerprint"]) not in profiles:
+        return False
+    # Even one recent failure from this address warrants a visible success.
+    return db.execute(
+        "SELECT 1 FROM ssh_attempts WHERE address=? AND at BETWEEN ? AND ? LIMIT 1",
+        (address, at - settings["ssh_window_seconds"], at),
+    ).fetchone() is None
+
+
 def collect_ssh(store, journal, cursor, at, settings):
     raw = journal.field(b"MESSAGE")
     parsed = ssh_fields(raw, journal.field(b"_EXE"), journal.field(b"_SYSTEMD_UNIT"))
@@ -123,7 +164,8 @@ def collect_ssh(store, journal, cursor, at, settings):
             fields[name] = int(val)
     if result == "Accepted":
         notice = event("ssh", "Connexion SSH réussie", settings["ssh_priority"], at, fields)
-        store.derived(cursor, notice, [(cursor, raw)])
+        known = known_ssh_login(store.db, raw, fields, at, settings)
+        store.derived(cursor, notice, [(cursor, raw)], known_ssh=known)
         return
 
     address = fields["ssh.address"]
