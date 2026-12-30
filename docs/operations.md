@@ -324,6 +324,36 @@ Before an approved rollout, [back up](#back-up) SQLite and the installed collect
 
 Restart only the collector in the approved window. Verify reader progress, continuity, pending notifications and filtered totals. Mission 09 uses the same schema as Mission 08. For rollback, restore the previous collector modules as a set and restart the collector against the current database. Retain the live database to preserve recent evidence and delivery receipts.
 
+## Mission 10 investigation and collection recovery
+
+### Recovering an investigation
+
+Use the configured operator account in the private assistant channel. Run `/status` and use the **alert ID** for retries. The response shows the latest failed analysis and the latest completed result whose publication exhausted its attempts. Both commands require investigations to be enabled.
+
+| Observation | Operator action |
+| --- | --- |
+| Queued, running or retrying automatically | Wait. Another request preserves the existing job, attempt count and schedule. |
+| Analysis timed out | Check collector load or worker response time as indicated. Once automatic retries end, use `/investigate alerte:<alert-id>` to retry the same job. |
+| Worker unavailable | Check the worker socket and the approved preflight procedure. Retry the analysis once the worker is available. |
+| Analysis failed and its diagnostic could not be published | Check the failure reason in `/status`. Use `/investigate` after correcting the cause. There is no completed result to resend. |
+| Analysis completed, publication exhausted | Check the investigations channel and bot access. If the result is absent, use `/republish alerte:<alert-id>`. |
+
+Republication resets only the publication counter and failure flag. It preserves any remaining backoff, the validated result, evidence, completion time and investigation ID. A pending or acknowledged publication cannot be rearmed. A lost Discord acknowledgement can still leave a visible message, so check the channel to avoid duplicates. Ordinary retention applies to exhausted jobs. Failure guidance uses fixed labels and never echoes arbitrary worker errors.
+
+### Reading a gap
+
+A warning identifies the source, cause and last previously observed entry time if available. The warning timestamp is when the reader detected a break. Use `/status` to see whether that source has since committed another observation. A successful health check alone leaves recovery unconfirmed. Silent sources may stay unconfirmed until a new entry arrives.
+
+Journal readers seek the next available entry after a missing cursor. Auditd checks the saved file identity and preceding bytes, then reads from the beginning of the rewritten file or the oldest available file if the original disappeared. An oversized line or an incomplete line in a rotated file also raises a warning. A partial line in the active file can still be completed.
+
+Treat the interval as potentially incomplete during an investigation. The previous entry time comes from the source, while detection and recovery use the collector clock. Replay can encounter older entries. These timestamps cannot establish the exact number of missing events or prove that missing evidence was recovered. Native cursors and file anchors remain local.
+
+### Upgrading from Mission 09
+
+Before an approved rollout, [back up](#back-up) the database and installed modules. Install the [complete collector module list](installation.md#2-install-the-application) together and restart only the collector in the approved window. The startup migration adds three nullable columns to `source_health` for the cause, previous entry time and first confirmed resumption. Earlier gaps have unknown recovery history. No worker, credentials or TOML changes are needed.
+
+Verify `/status`, existing queues and guild registration of `/republish` without triggering a resend. To roll back, restore the Mission 09 modules together and restart the collector. Keep the live database and its additional columns. Already queued publications can still run and messages already delivered cannot be recalled by rolling back.
+
 ## Back up
 
 Store backups in an encrypted, access-controlled location outside the checkout. Keep a record of the installed Git SHA, Codex and Falco versions, deployed unit files, local config and audit/rule overrides. Protect `config.toml`, journal exports and SQLite snapshots as incident data. Store the Discord token in the organization's secret store and reauthenticate the worker after restoration.

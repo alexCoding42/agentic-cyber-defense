@@ -15,8 +15,13 @@ LOG = logging.getLogger("agentic-cyber-defense")
 
 def observed(db, source, timestamp):
     # Sample once per observation. Silence after a caught-up read is not lag.
-    db.execute("UPDATE source_health SET last_seen=?,last_lag=? WHERE component=?",
-               (timestamp, max(0, time.time() - timestamp), source))
+    now = time.time()
+    # Record recovery only alongside a committed observation, never on a health probe.
+    db.execute("""
+        UPDATE source_health SET last_seen=?, last_lag=?,
+            gap_resumed=CASE WHEN gap_reason IS NOT NULL THEN coalesce(gap_resumed, ?) END
+        WHERE component=?
+    """, (timestamp, max(0, now - timestamp), now, source))
 
 
 def enqueue(db, alert_id, settings, *, automatic=False, now=None):
@@ -27,7 +32,7 @@ def enqueue(db, alert_id, settings, *, automatic=False, now=None):
             db.execute("""
                 UPDATE investigations SET state = 'queued', due = ?, attempts = 0, duration = NULL,
                     result = NULL, evidence = NULL, failure = NULL, publication_attempts = 0,
-                    published_at = NULL, publication_failed = 0
+                    published_at = NULL, publication_failed = 0, completed_at = NULL
                 WHERE id = ?
             """, (now, existing["id"]))
             return existing["id"], "queued"
@@ -46,6 +51,16 @@ def enqueue(db, alert_id, settings, *, automatic=False, now=None):
     """, (investigation_id, alert_id, state, auto_at, now,
           "plafond horaire des analyses automatiques atteint" if state == "skipped" else None))
     return investigation_id, state
+
+
+def retry_publication(db, alert_id):
+    """Rearm an exhausted result once, preserving its original analysis and retry delay."""
+    with db:
+        return db.execute("""
+            UPDATE investigations SET publication_failed=0, publication_attempts=0
+            WHERE alert_id=? AND state='done' AND result IS NOT NULL
+              AND published_at IS NULL AND publication_failed=1
+        """, (alert_id,)).rowcount == 1
 
 
 class Store:

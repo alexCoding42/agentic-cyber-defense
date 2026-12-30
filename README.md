@@ -159,8 +159,9 @@ Only the configured member of the private server can interact. Use guild-scoped 
 
 | Control | Behavior |
 | --- | --- |
-| `/status` | Shows source and unit health, last observed read delays, Auditd backlog, Discord delivery delays, continuity gaps, latest alert and active errors. A listening socket alone cannot confirm model availability. |
+| `/status` | Shows source and unit health, read and delivery delays, Auditd backlog, the latest gap per source, the latest alert and [investigation recovery steps](docs/operations.md#mission-10-investigation-and-collection-recovery). A listening socket alone cannot confirm model availability. |
 | `/investigate alerte:<alert-id>` | Requests analysis of a stored alert when enabled. Repeated requests return the existing job or requeue a failed or skipped job. |
+| `/republish alerte:<alert-id>` | Retries publication of a completed analysis after all automatic attempts failed. Check the investigations channel first. The worker does not run again. |
 | `/report periode:<1h\|6h\|24h\|7d>` | Counts alerts by priority and source, known SSH logins, known Hostinger activity, successful investigations and acknowledgements. |
 | **Investigate** | Requests analysis of the original alert. |
 | **Acknowledge** | Records when the operator first acknowledged the notification. |
@@ -169,7 +170,7 @@ Only the configured member of the private server can interact. Use guild-scoped 
 
 The [test workflow](.github/workflows/tests.yml) runs on pull requests and pushes to main. It requires the native journal fixture and fails on skipped tests. [Mission 08 tests](tests/test_mission08.py) exercise sustained ingestion, burst summaries, recovery and queue metrics.
 
-The [Mission 09 tests](tests/test_mission09.py) cover interrupted batches, schema upgrades and mixed alert histories. Run the Python unittest suite from the repository root.
+The [Mission 09 tests](tests/test_mission09.py) cover interrupted batches, schema upgrades and mixed alert histories. The [Mission 10 tests](tests/test_mission10.py) cover retry authorization, publication failures and continuity after rotation or truncation. Run the Python unittest suite from the repository root.
 
 ```sh
 python3.12 -m venv .venv

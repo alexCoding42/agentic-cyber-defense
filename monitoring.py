@@ -179,12 +179,19 @@ def transition(store, component, state, detail, settings, *, native_id=None, pro
     store.derived(native_id or f"{component}:{state}:{time.time_ns()}", alert, proof or ())
 
 
-def gap(store, source, key, settings):
+def gap(store, source, key, settings, *, reason="curseur du journal introuvable"):
     now = time.time()
+    row = store.db.execute("SELECT last_seen FROM source_health WHERE component=?", (source,)).fetchone()
+    previous = row[0] if row else None
+    # The native identifier is local deduplication material. Never copy it to the alert.
     alert = event("systemd", "Perte de continuité de la collecte", "Warning", now,
-                  {"monitor.component": source, "monitor.state": "gap"})
+                  {"monitor.component": source, "monitor.state": "gap",
+                   "monitor.reason": reason, "monitor.previous": previous})
     if store.derived(f"gap:{source}:{key}", alert):
-        store.db.execute("UPDATE source_health SET last_gap=? WHERE component=?", (now, source))
+        store.db.execute("""
+            UPDATE source_health SET last_gap=?, gap_reason=?, gap_before=?, gap_resumed=NULL
+            WHERE component=?
+        """, (now, reason, previous, source))
 
 
 def collect_unit(store, journal, cursor, at, settings):

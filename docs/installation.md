@@ -1,6 +1,6 @@
 # Installation
 
-These commands target a fresh Ubuntu 24.04 host. Run them from the checkout. For an existing installation, take a backup and follow the [Mission 09 upgrade procedure](operations.md#mission-09-journal-batches-and-storage) before replacing files or restarting units.
+These commands target a fresh Ubuntu 24.04 host. Run them from the checkout. For an existing installation, take a backup and follow the [Mission 10 upgrade procedure](operations.md#mission-10-investigation-and-collection-recovery) before replacing files or restarting units.
 
 ## 1. Prepare the host
 
