@@ -16,9 +16,9 @@ import discord
 
 from journal import Journal
 from main import (
-    Bot, CHANNEL_KEYS, HOSTINGER_CONTEXT, POLICY, StartupError, Store, deliver, gateway, load_config, make_embed,
-    parse_alert,
+    Bot, CHANNEL_KEYS, StartupError, Store, deliver, gateway, load_config, make_embed,
 )
+from notification_policy import HOSTINGER_CONTEXT, POLICY, parse_alert
 
 
 def alert(priority="Warning", rule="Règle de test", timestamp="2026-03-29T01:03:00.123456789Z", **fields):
@@ -90,7 +90,7 @@ class StoreTests(unittest.TestCase):
         raw = alert(rule="Execution from /dev/shm", **fields)
         updated_fields = fields | updated_commands
         updated_raw = alert(rule="Execution from /dev/shm", **updated_fields)
-        with patch("main.HOSTINGER_COMMAND_HASH_PAIRS", hash_pairs):
+        with patch("notification_policy.HOSTINGER_COMMAND_HASH_PAIRS", hash_pairs):
             self.store.collect("disabled", raw, None, 30)
             self.store.collect("exact", raw, None, 30, filter_hostinger_telemetry=True)
             self.store.collect("exact", raw, None, 30)

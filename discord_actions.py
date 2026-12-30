@@ -12,7 +12,8 @@ from discord import app_commands
 
 from audit_source import BATCH_SIZE, QUIET_SECONDS
 from dfir import ID
-from investigations import enqueue
+from notification_policy import REPORTABLE_SQL
+from persistence import enqueue
 
 LOG = logging.getLogger("agentic-cyber-defense")
 HEALTH_STATES = {
@@ -234,8 +235,8 @@ class Actions:
                 lines.append(f"Dernière rupture · {component} · <t:{int(last_gap)}:R>")
             if status in ("unavailable", "unhealthy", "stopped", "failed"):
                 active.append(component)
-        last_alert = self.db.execute("""
-            SELECT raw ->> '$.rule',collected_at FROM events WHERE hostinger_telemetry=0 AND known_ssh=0
+        last_alert = self.db.execute(f"""
+            SELECT raw ->> '$.rule',collected_at FROM events WHERE {REPORTABLE_SQL}
             ORDER BY collected_at DESC LIMIT 1
         """).fetchone()
         if last_alert:
@@ -264,13 +265,13 @@ class Actions:
             return
         since = time.time() - PERIODS[periode.value]
         priorities, sources = Counter(), Counter()
-        rows = self.db.execute("""
+        rows = self.db.execute(f"""
             SELECT raw ->> '$.priority' AS priority,
                    CASE WHEN cursor IS NOT NULL THEN 'falco'
                         WHEN raw ->> '$.source' IN ('ssh','auditd','systemd') THEN raw ->> '$.source'
                         ELSE 'diagnostic-local' END AS source,
                    count(*) AS total
-            FROM events WHERE collected_at>=? AND hostinger_telemetry=0 AND known_ssh=0 GROUP BY priority, source
+            FROM events WHERE collected_at>=? AND {REPORTABLE_SQL} GROUP BY priority, source
         """, (since,))
         for priority, source, total in rows:
             priorities[priority] += total

@@ -1,6 +1,6 @@
 # Installation
 
-These commands target a fresh Ubuntu 24.04 host. Run them from the checkout. For an existing installation, take a backup and follow the maintenance procedure before replacing files or restarting units.
+These commands target a fresh Ubuntu 24.04 host. Run them from the checkout. For an existing installation, take a backup and follow the [Mission 09 upgrade procedure](operations.md#mission-09-journal-batches-and-storage) before replacing files or restarting units.
 
 ## 1. Prepare the host
 
@@ -27,7 +27,7 @@ sudo adduser --system --group --no-create-home agentic-defense
 sudo install -d -m 0755 /opt/agentic-cyber-defense /opt/agentic-defense-ai/bin \
   /opt/agentic-defense-ai/codex-resources
 sudo install -m 0644 main.py journal.py dfir.py evidence.py investigations.py discord_actions.py monitoring.py audit_source.py \
-  /opt/agentic-cyber-defense/
+  persistence.py migrations.py notification_policy.py /opt/agentic-cyber-defense/
 sudo install -m 0644 codex_worker.py dfir.py /opt/agentic-defense-ai/
 sudo python3.12 -m venv /opt/agentic-cyber-defense/venv
 sudo /opt/agentic-cyber-defense/venv/bin/python -m pip install -r requirements.txt

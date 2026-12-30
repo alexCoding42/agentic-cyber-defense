@@ -300,6 +300,30 @@ Cross-process grouping requires a single successful matching syscall, a shared n
 
 After approval, [back up](#back-up) SQLite and the installed modules. Install `audit_source.py`, `monitoring.py`, `main.py` and `discord_actions.py` together and restart only the collector. No additional settings or source permissions are required. Check the four Discord channels, reader progress and queue ages. The schema adds indexes, a nullable read delay, burst metadata and the last delivery time per route. For rollback, let queued summaries drain first where possible. Restore the previous four modules together and restart the collector with the current database. An older collector can send a pending summary as an ordinary grouped event without the full breakdown.
 
+## Mission 09 journal batches and storage
+
+Falco, SSH and systemd journal readers process up to 32 entries in one SQLite transaction. Each reader checks a five-millisecond budget between entries, commits its final cursor with all evidence and queue changes, then yields to the event loop. A single slow entry or disk sync can exceed that budget. Idle polling and the separate Auditd reader retain their existing behavior.
+
+The store keeps WAL, full synchronization and foreign keys enabled. On interruption, the next reader resumes from the last committed cursor. Uncommitted entries must still be available in journald for replay. Check the continuity indicators in `/status` after restart.
+
+Known SSH and Hostinger events retain their stored classification even when profiles change. They remain available for manual investigations and have separate counts in `/report`. Informational and Debug events count toward ordinary event totals but do not enter the delivery queue. Grouped notices count once per original event. The latest alert in `/status` uses the same inclusion rule as those totals.
+
+### Comparing replay performance
+
+Run the synthetic benchmark from the repository root with the collector dependencies installed.
+
+```sh
+PYTHONPATH=. .venv/bin/python -B tests/benchmark_journal.py
+```
+
+The benchmark uses a fresh temporary SQLite file for each of five runs of 512 SSH successes. It reports throughput, the 95th percentile from entry selection to the next event-loop turn with committed queue data, and the longest delay between observer turns. Compare medians on the same host and filesystem using the same script. These timings exclude Discord network latency. No live journal, account or remote service is required.
+
+### Updating an existing collector
+
+Before an approved rollout, [back up](#back-up) SQLite and the installed collector files. Test the upgrade on a protected copy. Install the complete [collector module list](installation.md#2-install-the-application) together, including `persistence.py`, `migrations.py` and `notification_policy.py`. Earlier mission-specific file lists are historical. The worker, credentials, permissions and TOML need no changes.
+
+Restart only the collector in the approved window. Verify reader progress, continuity, pending notifications and filtered totals. Mission 09 uses the same schema as Mission 08. For rollback, restore the previous collector modules as a set and restart the collector against the current database. Retain the live database to preserve recent evidence and delivery receipts.
+
 ## Back up
 
 Store backups in an encrypted, access-controlled location outside the checkout. Keep a record of the installed Git SHA, Codex and Falco versions, deployed unit files, local config and audit/rule overrides. Protect `config.toml`, journal exports and SQLite snapshots as incident data. Store the Discord token in the organization's secret store and reauthenticate the worker after restoration.
