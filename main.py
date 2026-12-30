@@ -135,6 +135,13 @@ def make_embed(item, token):
     attempts = event["output_fields"].get("event.count")
     if type(attempts) is int:
         embed.add_field(name="Tentatives SSH", value=str(attempts))
+    if item["cursor"] is None and raw_source == "systemd" and event["output_fields"].get("monitor.state") == "gap":
+        fields = event["output_fields"]
+        previous = fields.get("monitor.previous")
+        embed.add_field(name="Rupture", value=fields.get("monitor.reason", "cause inconnue"), inline=False)
+        embed.add_field(name="Dernière entrée avant rupture",
+                        value=f"<t:{int(previous)}:F>" if previous is not None else "heure inconnue", inline=False)
+        embed.add_field(name="Reprise", value="À confirmer dans /status · pertes indéterminées.", inline=False)
     for label, field in details(event, item["journal_host"]).items():
         if summary and label == "Opération Auditd":
             continue

@@ -12,15 +12,43 @@ from persistence import enqueue as enqueue
 
 LOG = logging.getLogger("agentic-cyber-defense")
 
+# Only these fixed diagnostics may cross the worker, log and Discord boundaries.
+# Match historical SQLite failure labels as well as new failures.
+FAILURE_ACTIONS = {
+    "délai d’investigation dépassé": "Vérifier la charge du collecteur.",
+    "délai Codex dépassé": "Vérifier le délai de réponse du worker.",
+    "service IA indisponible": "Vérifier le worker et son socket.",
+    "confinement Codex indisponible": "Vérifier le confinement du worker.",
+    "connexion ChatGPT du service indisponible": "Vérifier la connexion du worker à ChatGPT.",
+    "échec de Codex": "Vérifier le fonctionnement du worker.",
+    "réponse du service IA invalide": "Vérifier la version du worker.",
+    "résultat JSON invalide": "Vérifier le format de la réponse.",
+    "collecte du contexte impossible": "Vérifier les sources de la collecte.",
+    "alerte d’origine indisponible": "Vérifier la conservation de l’alerte.",
+    "limite de contexte insuffisante pour l’alerte d’origine": "Vérifier la taille du contexte.",
+    "interruption du service pendant l’analyse": "Vérifier la stabilité du collecteur.",
+    "cause inconnue": "Vérifier le collecteur et le worker.",
+}
+
+
+def safe_failure(reason):
+    return reason if reason in FAILURE_ACTIONS else "cause inconnue"
+
+
+def failure_help(reason):
+    reason = safe_failure(reason)
+    return f"{reason}. {FAILURE_ACTIONS[reason]} Puis relancer avec /investigate."
+
 
 def recover(db, settings):
     now = time.time()
     with db:
         db.execute("""
             UPDATE investigations SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,
-                failure = 'interruption du service pendant l’analyse', due = ?
+                failure = 'interruption du service pendant l’analyse', due = ?,
+                completed_at = CASE WHEN attempts >= ? THEN ? END
             WHERE state = 'running'
-        """, (settings["analysis_attempts"], now))
+        """, (settings["analysis_attempts"], now, settings["analysis_attempts"], now))
 
 
 def claim(db):
@@ -53,7 +81,7 @@ async def analyze(db, collect, settings, runner=request):
             if isinstance(error, TimeoutError):
                 failure = "délai d’investigation dépassé"
             elif isinstance(error, AnalysisError):
-                failure = str(error)
+                failure = safe_failure(str(error))
             else:
                 failure = "collecte du contexte impossible"
             state = "retry" if job["attempts"] < settings["analysis_attempts"] else "failed"
@@ -108,14 +136,16 @@ async def publish(db, bot, render, settings):
             with db:
                 db.execute("""
                     UPDATE investigations SET publication_attempts = ?, publication_failed = ?, due = ?
-                    WHERE id = ? AND state = ?
+                    WHERE id = ? AND state = ? AND completed_at IS ?
                 """, (count, count >= settings["publication_attempts"], time.time() + max(wait, 2 ** count),
-                      job["id"], job["state"]))
+                      job["id"], job["state"], job["completed_at"]))
             LOG.warning("Publication de l’investigation %s différée (%s).", job["id"], type(error).__name__)
         else:
             with db:
-                db.execute("UPDATE investigations SET published_at = ? WHERE id = ? AND state = ?",
-                           (time.time(), job["id"], job["state"]))
+                # A failed analysis could have been retried and failed again during send().
+                db.execute("""
+                    UPDATE investigations SET published_at = ? WHERE id = ? AND state = ? AND completed_at IS ?
+                """, (time.time(), job["id"], job["state"], job["completed_at"]))
         await asyncio.sleep(0)
 
 

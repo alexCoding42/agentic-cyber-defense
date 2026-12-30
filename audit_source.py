@@ -266,7 +266,8 @@ def ingest(store, path, settings):
         reset = index is None or not valid_position(files[index], offset, mark["anchor"])
         if reset:
             first = (mark["device"], mark["inode"], offset, mark["anchor"].hex())
-            gap(store, SOURCE, str(first), settings)
+            reason = "fichier de reprise introuvable" if index is None else "fichier tronqué ou réécrit"
+            gap(store, SOURCE, str(first), settings, reason=reason)
             index, offset, skipping = (index if index is not None else 0), 0, False
         remaining = BATCH_SIZE
         last_event = None
@@ -279,14 +280,21 @@ def ingest(store, path, settings):
                     break
                 if skipping:
                     skipping = not raw.endswith(b"\n")
-                elif len(raw) > MAX_LINE:
-                    gap(store, SOURCE, f"{info.st_ino}:{begin}:record-size", settings)
+                elif len(raw) > MAX_LINE or not raw.endswith(b"\n"):
+                    oversized = len(raw) > MAX_LINE
+                    if not oversized:
+                        handle.seek(begin)
+                        if info.st_ino == files[-1][0].st_ino:
+                            break  # The writer can still complete the active file's last line.
+                    if last_event is not None:
+                        observed(db, SOURCE, last_event)
+                        last_event = None
+                    kind = "record-size" if oversized else "partial"
+                    reason = "ligne trop longue" if oversized else "ligne incomplète après rotation"
+                    gap(store, SOURCE, f"{info.st_ino}:{begin}:{kind}", settings, reason=reason)
+                    if not oversized:
+                        break
                     skipping = not raw.endswith(b"\n")
-                elif not raw.endswith(b"\n"):
-                    handle.seek(begin)
-                    if info.st_ino != files[-1][0].st_ino:
-                        gap(store, SOURCE, f"{info.st_ino}:{begin}:partial", settings)
-                    break
                 else:
                     header = record_header(raw)
                     if header:

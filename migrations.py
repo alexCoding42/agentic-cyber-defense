@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS source_cursors (
 CREATE TABLE IF NOT EXISTS source_health (
     component TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL,
     changed_at REAL NOT NULL, checked_at REAL NOT NULL, last_seen REAL, last_gap REAL, incident_rank INTEGER NOT NULL,
-    last_lag REAL
+    last_lag REAL, gap_reason TEXT, gap_before REAL, gap_resumed REAL
 );
 CREATE TABLE IF NOT EXISTS ssh_attempts (
     cursor TEXT PRIMARY KEY, address TEXT NOT NULL, at REAL NOT NULL, raw TEXT NOT NULL
@@ -107,7 +107,7 @@ CREATE INDEX IF NOT EXISTS notification_members ON events(notification_id);
 ADDITIONS = {
     "events": {"hostinger_telemetry": "INTEGER NOT NULL DEFAULT 0", "known_ssh": "INTEGER NOT NULL DEFAULT 0"},
     "investigations": {"completed_at": "REAL"},
-    "source_health": {"last_lag": "REAL"},
+    "source_health": {"last_lag": "REAL", "gap_reason": "TEXT", "gap_before": "REAL", "gap_resumed": "REAL"},
 }
 
 
